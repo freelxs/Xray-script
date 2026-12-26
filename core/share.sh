@@ -62,7 +62,6 @@ declare SHARE_LINK          # 存储最终生成的分享链接
 # 声明一系列变量用于存储分享链接的各个组成部分，便于拼接不同类型的链接
 declare SHARE_LINK_COMPONENT_VLESS   # VLESS 协议的基础部分
 declare SHARE_LINK_COMPONENT_TROJAN  # Trojan 协议的基础部分
-declare SHARE_LINK_COMPONENT_MKCP    # mKCP 网络传输的参数部分
 declare SHARE_LINK_COMPONENT_TLS     # TLS 安全传输的参数部分
 declare SHARE_LINK_COMPONENT_REALITY # Reality 安全传输的参数部分
 declare SHARE_LINK_COMPONENT_XHTTP   # XHTTP 网络传输的参数部分
@@ -336,6 +335,9 @@ PublicKey        : ${CLIENT_CONFIG[public_key]}
 ShortId          : ${CLIENT_CONFIG[short_id]}
 SpiderX          : /
 EOF
+    if [[ -n "${CLIENT_CONFIG[encryption]}" ]]; then
+        printf 'encryption       : %s\nfinalmask        : %s\n' "${CLIENT_CONFIG[encryption]}" "${CLIENT_CONFIG[finalmask]}"
+    fi
 }
 
 # =============================================================================
@@ -350,8 +352,6 @@ function get_share_link_component() {
     SHARE_LINK_COMPONENT_VLESS="${CLIENT_CONFIG[protocol]}://${CLIENT_CONFIG[uuid]}@${CLIENT_CONFIG[remote_host]}:${CLIENT_CONFIG[port]}?type=${CLIENT_CONFIG[type]}"
     # 生成 Trojan 协议基础链接部分 (协议://密码@地址:端口?网络类型=...)
     SHARE_LINK_COMPONENT_TROJAN="${CLIENT_CONFIG[protocol]}://${CLIENT_CONFIG[password]}@${CLIENT_CONFIG[remote_host]}:${CLIENT_CONFIG[port]}?type=${CLIENT_CONFIG[type]}"
-    # 生成 mKCP 网络传输参数部分 (&seed=...)
-    SHARE_LINK_COMPONENT_MKCP="&seed=${CLIENT_CONFIG[seed]}"
     # 生成 TLS 安全传输参数部分 (&security=tls&sni=...&alpn=h2&fp=chrome)
     SHARE_LINK_COMPONENT_TLS="&security=${CLIENT_CONFIG[security]}&sni=${CLIENT_CONFIG[server_name]}&alpn=h2&fp=chrome"
     # 生成 Reality 安全传输参数部分 (&security=reality&sni=...&pbk=...&sid=...&spx=%2F&fp=chrome)
@@ -371,10 +371,30 @@ function get_share_link_component() {
 # 返回值: 无 (直接修改全局变量 SHARE_LINK)
 # =============================================================================
 function get_mkcp_share_link() {
-    # 获取分享链接的各个组件
+    local encryption_uri finalmask_uri
     get_share_link_component
-    # 将 VLESS 基础部分和 mKCP 参数部分拼接成完整链接
-    SHARE_LINK="${SHARE_LINK_COMPONENT_VLESS}${SHARE_LINK_COMPONENT_MKCP}"
+    if jq -e '.xray | has("kcp_vless") | not' <<<"${SCRIPT_CONFIG}" >/dev/null &&
+        jq -e '.inbounds[1].settings.decryption == "none"' <<<"${XRAY_CONFIG}" >/dev/null; then
+        SHARE_LINK="${SHARE_LINK_COMPONENT_VLESS}&seed=${CLIENT_CONFIG[seed]}"
+        return 0
+    fi
+
+    # 仅当脚本保存的密钥与服务端入站匹配时，才导出客户端参数。
+    if ! CLIENT_CONFIG[encryption]="$(printf '%s\n' "${XRAY_CONFIG}" "${SCRIPT_CONFIG}" | jq -esr '
+        .[0].inbounds[1].settings.decryption as $active
+        | .[1].xray.kcp_vless
+        | select(($active | type == "string" and startswith("mlkem768x25519plus.")) and .decryption == $active)
+        | .encryption | select(type == "string" and startswith("mlkem768x25519plus."))
+    ' 2>/dev/null)" || ! CLIENT_CONFIG[finalmask]="$(jq -ec '
+        .inbounds[1].streamSettings.finalmask
+        | select(any(.udp[]; .type == "mkcp-legacy" and (.settings.value | type == "string" and length > 0)))
+    ' <<<"${XRAY_CONFIG}" 2>/dev/null)"; then
+        jq -r '.share.mkcp_config_inconsistent' <<<"${I18N_DATA}" >&2
+        return 1
+    fi
+    encryption_uri="$(jq -nr --arg value "${CLIENT_CONFIG[encryption]}" '$value | @uri')" || return
+    finalmask_uri="$(jq -nr --arg value "${CLIENT_CONFIG[finalmask]}" '$value | @uri')" || return
+    SHARE_LINK="${SHARE_LINK_COMPONENT_VLESS}&security=none&encryption=${encryption_uri}&fm=${finalmask_uri}"
 }
 
 # =============================================================================
@@ -596,6 +616,31 @@ function show_sni_config() {
     get_sni_reality_down_share_link
 }
 
+# 不修改旧节点的 CLIENT_CONFIG 或 SHARE_LINK；只导出与服务端入站一致的客户端参数。
+function show_sni_encryption_config() {
+    jq -e '.xray.sni_encryption != null' <<<"${SCRIPT_CONFIG}" >/dev/null || return 0
+    local link
+    if ! link="$(printf '%s\n' "${XRAY_CONFIG}" "${SCRIPT_CONFIG}" | jq -esr '
+        .[1].xray.sni_encryption as $pq | .[1].nginx.cdn as $cdn
+        | select($cdn | test("^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$"))
+        | select($pq.uuid | test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"))
+        | select($pq.path | test("^/pq-[a-f0-9]{32}/$"))
+        | select($pq.decryption | test("^mlkem768x25519plus\\.native\\.600s\\.[A-Za-z0-9_-]{86}$"))
+        | select($pq.encryption | test("^mlkem768x25519plus\\.native\\.0rtt\\.[A-Za-z0-9_-]{1579}$"))
+        | [.[0].inbounds[] | select(.tag == "VLESS-XHTTP-SNI-PQ")]
+        | select(length == 1) | .[0]
+        | select(.protocol == "vless" and .settings.decryption == $pq.decryption
+            and any(.settings.clients[]; .id == $pq.uuid) and .streamSettings.network == "xhttp"
+            and .streamSettings.xhttpSettings.path == $pq.path)
+        | "vless://\($pq.uuid)@\($cdn):443?type=xhttp&mode=auto&security=tls&sni=\($cdn)&host=\($cdn)&alpn=h2&fp=chrome&path=\($pq.path | @uri)&encryption=\($pq.encryption | @uri)#SNI-ML-KEM-768-XHTTP"
+    ' 2>/dev/null)"; then
+        jq -r '.share.sni_encryption_config_inconsistent' <<<"${I18N_DATA}" >&2
+        return 0
+    fi
+    printf '\n%s\n' "$(jq -r '.share.sni_encryption_link' <<<"${I18N_DATA}")" >&2
+    printf '%s\n' "${link}"
+}
+
 # =============================================================================
 # 函数名称: main
 # 功能描述: 脚本的主入口函数。
@@ -620,7 +665,7 @@ function main() {
 
     # 根据脚本配置中的 tag (转换为小写) 选择不同的处理分支
     case "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag | ascii_downcase')" in
-    mkcp) get_mkcp_share_link ;;      # mKCP 模式
+    mkcp) get_mkcp_share_link || return ;; # mKCP 模式
     xhttp) get_xhttp_share_link ;;    # XHTTP 模式
     trojan) get_trojan_share_link ;;  # Trojan 模式
     fallback) show_fallback_config ;; # Fallback 模式
@@ -630,6 +675,9 @@ function main() {
 
     # 显示最终的配置和链接信息 (重定向到标准错误输出 >&2，虽然不太常见)
     show_config >&2
+    if jq -e '(.xray.tag // "" | ascii_downcase) == "sni"' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        show_sni_encryption_config
+    fi
 }
 
 # --- 脚本执行入口 ---

@@ -307,6 +307,7 @@ function menu_config() {
     echo -e "5. $(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.config_management.info5")"
     # 打印分隔线
     echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(jq -r '.menu.index.option0' <<<"${I18N_DATA}")"
 }
 
 # =============================================================================
@@ -376,6 +377,9 @@ function menu_sni_config() {
     echo -e "${GREEN}7.${NC} $(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.sni_config.option7")"
     echo -e "${GREEN}8.${NC} $(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.sni_config.option8")"
     echo -e "${GREEN}9.${NC} $(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.sni_config.option9")"
+
+    echo -e "${GREEN}10.${NC} $(jq -r '.menu.sni_config.option10' <<<"${I18N_DATA}")"
+    echo -e "${GREEN}11.${NC} $(jq -r '.menu.sni_config.option11' <<<"${I18N_DATA}")"
 
     # 打印分隔线
     echo -e "------------------------------------------------------"

@@ -12,7 +12,7 @@
     "multiple_values": "多个值请用英文逗号分隔"
   },
   "main": {
-    "not_support": "当前脚本配置类型不是 SNI ，无法使用该功能",
+    "sni_setup_hint": "SNI 配置管理仅用于已启用 SNI 的部署。如需启用，请选择：1. 更新配置 → 6. SNI分流复合配置。",
     "handler_failed": "操作执行失败，已安全退出以避免污染配置或环境"
   },
   "menu": {
@@ -58,13 +58,13 @@
     },
     "protocol_config": {
       "title": "可选配置",
-      "option1": "VLESS+mKCP+seed",
+      "option1": "VLESS Encryption+mKCP",
       "option2": "VLESS+Vision+REALITY",
       "option3": "VLESS+XHTTP+REALITY",
       "option4": "Trojan+XHTTP+REALITY",
       "option5": "双协议复合配置",
       "option6": "SNI分流复合配置",
-      "info1": "mKCP 牺牲带宽来降低延迟。传输同样的内容，mKCP 一般比 TCP 消耗更多的流量",
+      "info1": "mKCP 用更多流量换取更低延迟。新配置需要 Xray-core v26.6.1 或更新版；客户端需支持 VLESS Encryption 和 FinalMask",
       "info2": "XTLS(Vision) 解决 TLS in TLS 问题",
       "info3": "XHTTP 全场景通吃的时代正式到来(详情: https://github.com/XTLS/Xray-core/discussions/4113    )",
       "info3_1": "XHTTP 默认有多路复用，延迟比 Vision 低但多线程测速不如它",
@@ -85,8 +85,8 @@
       "title": "CA 厂商",
       "option1": "ZeroSSL",
       "option2": "Let's Encrypt",
-      "info1": "脚本默认 CA 服务器是 ZeroSSL，有时可能会导致获取证书的时候一直出现：Pending，The CA is processing your order，please just wait.",
-      "info2": "Let's Encrypt 不再支持 OCSP 装订功能，但不影响 REALITY 的使用"
+      "info1": "脚本默认使用 ZeroSSL。订单长时间等待或失败时，脚本不会自动切换 CA。",
+      "info2": "Let's Encrypt 仅在手动选择时使用，已不再提供 OCSP 响应。需要 OCSP 装订时，请保留 ZeroSSL。"
     },
     "config_management": {
       "title": "管理配置",
@@ -98,7 +98,7 @@
       "option6": "设置语言",
       "info1": "更新配置功能为整个配置的更新",
       "info2": "管理屏蔽或 WARP 分流",
-      "info3": "包含 Nginx 更新，修改域名，修改 Web 配置等",
+      "info3": "仅管理已有的 SNI 配置：更新 Nginx、修改域名或 Web 配置等",
       "info4": "(非 SNI 配置) 修改 Xray 监听端口，并自动重启服务",
       "info5": "geodata 由 https://github.com/Loyalsoldier/v2ray-rules-dat  提供"
     },
@@ -130,6 +130,8 @@
       "option7": "重置 Cloudreve v3 版管理员数据",
       "option8": "切换 CA 厂商",
       "option9": "管理自定义域名与反代应用",
+      "option10": "启用独立 SNI 加密入口 (ML-KEM-768)",
+      "option11": "关闭独立 SNI 加密入口",
       "info1": "Reality 对应的域名",
       "info2": "套用 CDN 的域名",
       "info3": "切换后会写入配置，并影响后续证书签发",
@@ -152,10 +154,16 @@
       "config_update": "正在更新脚本配置"
     },
     "xray": {
-      "config_update": "正在更新 Xray 配置"
+      "config_update": "正在更新 Xray 配置",
+      "mkcp_version": "新 mKCP 配置需要 Xray-core v26.6.1 或更新版，请先升级或选择受支持的核心版本。",
+      "mkcp_keygen_failed": "无法生成 mKCP 的 VLESS Encryption 配对参数，请检查 Xray-core 的 vlessenc 命令。现有节点配置未改动。",
+      "mkcp_config_failed": "新式 mKCP 配置未通过校验，请检查核心版本、GeoData 和配置。现有节点配置未改动。"
     },
     "warp": {
-      "status": "WARP PROXY 没有开启，无法添加 WARP 分流"
+      "status": "WARP PROXY 没有开启，无法添加 WARP 分流",
+      "container_ip_failed": "无法读取 WARP 容器的 IPv4 地址，请检查 Docker 和容器状态。",
+      "config_failed": "WARP 的 Xray 配置未通过校验，请检查核心、GeoData 和出站配置。",
+      "custom_legacy": "当前核心不再读取 WARP SOCKS 出站的 settings.servers，请先手动迁移自定义设置。"
     },
     "geodata": {
       "close_cron": "成功停止 geodata 自动更新任务",
@@ -164,7 +172,12 @@
     },
     "nginx": {
       "close_cron": "成功停止 nginx 自动更新任务",
-      "open_cron": "成功开启 nginx 自动更新任务"
+      "open_cron": "成功开启 nginx 自动更新任务",
+      "migration_http_skipped": "跳过旧版 HTTP 模板迁移：redirect.conf 或 restrict.conf 已自定义、缺失或为符号链接。请手动对照新版模板检查。",
+      "migration_lock_failed": "无法锁定 Nginx 配置目录。请等待正在执行的签发或迁移完成后重试。",
+      "migration_failed": "旧版 Nginx 模板迁移未完成；原有配置未改动或已恢复。",
+      "migration_restore_failed": "无法完整恢复 Nginx 配置或运行状态，请检查迁移备份目录：",
+      "migration_success": "已迁移原版旧 Nginx 模板。"
     },
     "custom_sites": {
       "empty": "当前没有自定义站点",
@@ -177,7 +190,17 @@
       "syncing": "正在同步自定义站点配置"
     },
     "sni": {
-      "port_guard_fail": "SNI 初始化已停止：必需端口检查未通过"
+      "port_guard_fail": "SNI 初始化已停止：必需端口检查未通过",
+      "duplicate_domain": "REALITY 域名与 CDN 域名不能相同。",
+      "encryption_needs_sni": "请先完成 SNI 配置，并启动 Xray 和 Nginx。",
+      "encryption_disable_first": "请先在 SNI 配置管理中关闭独立 SNI 加密入口。",
+      "encryption_cdn_site": "无法安全修改 CDN 站点：请检查站点链接、CDN server 开头与受管入口是否被修改。",
+      "encryption_keygen": "未能生成 ML-KEM-768 配对参数，请升级到支持 vlessenc 的 Xray-core。",
+      "encryption_config": "独立 SNI 加密入口未通过 Xray 校验或其套接字已被占用。",
+      "encryption_failed": "未能应用独立 SNI 加密入口变更，已恢复原配置。",
+      "encryption_restore_failed": "独立 SNI 加密入口回滚未完成，请检查服务和备份目录：",
+      "encryption_enabled": "已启用独立 SNI 加密入口；请通过分享菜单获取新链接。",
+      "encryption_disabled": "已关闭独立 SNI 加密入口，原节点仍可使用。"
     }
   },
   "read": {
@@ -187,12 +210,12 @@
     "block_cn": "是否开启国内 ip 屏蔽 [Y/n] ",
     "block_ad": "是否开启广告屏蔽 [Y/n] ",
     "auto_geo": "是否开启 geodata 自动更新功能 [Y/n] ",
-    "port": "请输入 port (端口范围是 1-65535 ，默认: 443, mKCP随机生成): ",
+    "port": "请输入 Xray 监听端口 (范围: 1-65535，默认: 443，mKCP 随机生成): ",
     "uuid": "请输入 UUID (支持自定义字符串，默认自动生成): ",
     "fallback": "请输入 Fallback UUID (支持自定义字符串，默认自动生成): ",
     "seed": "请输入 seed (默认自动生成): ",
     "password": "请输入 password (默认自动生成): ",
-    "target": "请输入目标域名 target (默认随机选择): ",
+    "target": "请输入 REALITY 目标 (域名[:端口]，默认端口: 443；留空随机选域名): ",
     "only_change_domain": "仅更新域名 [Y/n]: ",
     "domain": "请输入网站域名 (供 Reality 使用): ",
     "cdn": "请输入网站域名 (供 CDN 使用): ",
@@ -215,7 +238,10 @@
     "link": "分享链接",
     "qr": "二维码",
     "address_missing": "没有可用于分享链接的本机地址。请设置 network.public_ip 或 XRAY_SCRIPT_PUBLIC_IP。除非设置 XRAY_SCRIPT_IP_LOOKUP=1，否则不会向第三方查询。",
-    "address_private": "分享链接地址不是公网 IP。如果客户端从公网连接，请设置 network.public_ip 或 XRAY_SCRIPT_PUBLIC_IP。除非设置 XRAY_SCRIPT_IP_LOOKUP=1，否则不会向第三方查询。"
+    "address_private": "分享链接地址不是公网 IP。如果客户端从公网连接，请设置 network.public_ip 或 XRAY_SCRIPT_PUBLIC_IP。除非设置 XRAY_SCRIPT_IP_LOOKUP=1，否则不会向第三方查询。",
+    "mkcp_config_inconsistent": "mKCP 的脚本配置与 Xray 入站不匹配，未生成分享链接。请检查配对参数和 FinalMask。",
+    "sni_encryption_link": "独立 SNI 加密入口（VLESS ML-KEM-768 + XHTTP）",
+    "sni_encryption_config_inconsistent": "独立 SNI 加密入口的脚本状态与 Xray 配置不符，未输出其链接。"
   },
   "check": {
     "ip": {
@@ -286,7 +312,7 @@
     },
     "tcp": {
       "connect_check": "正在测试 TCP 连接：",
-      "connect_fail": "无法连接到 ${domain}:443"
+      "connect_fail": "无法连接到 "
     },
     "tls": {
       "info": "正在获取 TLS 信息：",
@@ -380,6 +406,10 @@
       "start": "启动 Cloudreve v4 服务",
       "stop": "停止 Cloudreve v4 服务",
       "update": "更新 Cloudreve v4 镜像",
+      "postgres_config_error": "无法从实际生效的 Cloudreve v4 Compose 配置读取 PostgreSQL 镜像，已取消更新。",
+      "postgres_pin_required": "请先将官方 postgres 镜像固定到与现有数据一致的主版本，再执行更新。不要使用 latest。",
+      "postgres_version_unknown": "无法确认运行中的 PostgreSQL 主版本，已取消更新。请检查数据库容器后重试。",
+      "postgres_major_mismatch": "运行中的 PostgreSQL 主版本为 {running}，Compose 指定了 {requested}。已取消更新；如需切换主版本，请先备份并单独迁移数据库。",
       "purge": "卸载 Cloudreve v4 服务",
       "start_service": "启动 Cloudreve v4 服务",
       "install_fallback": "未找到 Cloudreve v4 相关目录"
@@ -409,18 +439,33 @@
       "fail_create_acme_dir": "无法创建 ACME 验证目录: ${ACME_WEBROOT_PATH}",
       "fail_create_cert_dir": "无法创建 SSL 证书目录: ${cert_path}",
       "fail_backup_nginx": "无法备份 Nginx 配置文件: ${nginx_conf}",
+      "no_nginx_conf": "Nginx 正在运行，但找不到预期的 nginx.conf；为避免无法恢复，已停止签发。",
+      "fail_prepare_nginx": "无法准备或验证 HTTP-01 所需的临时 Nginx 配置。",
+      "fail_restore_nginx": "无法恢复 Nginx 配置或服务，请检查 Nginx 及临时工作目录: ${backup_dir}",
       "fail_reload_nginx": "Nginx 重载失败，请检查配置文件。",
       "fail_start_nginx": "Nginx 启动失败，请检查配置文件。",
-      "fail_first_attempt": "首次签发失败，尝试启用调试模式重新签发...",
-      "zerossl_pending_switch": "ZeroSSL 签发失败并出现 Pending（The CA is processing your order），已自动切换为 Let's Encrypt 继续申请。",
       "letsencrypt_retry": "Let's Encrypt 第 ${attempt} 次申请证书...",
       "letsencrypt_fail": "证书申请失败，请检查防火墙与配置。",
-      "fail_ecc_issue": "ECC 证书申请失败。",
-      "fail_install_cert": "安装证书失败。"
+      "fail_zerossl": "ZeroSSL ECC 证书签发失败，未切换 CA。请查看上方 acme.sh 日志。",
+      "fail_install_cert": "安装证书失败。",
+      "fail_lock_nginx": "无法锁定 Nginx 配置目录。请等待正在执行的签发或模板迁移完成后重试。"
+    },
+    "acme": {
+      "retry_after": "CA 返回的 Retry-After 时间过长，acme.sh 已停止等待订单。此错误本身不代表 HTTP-01 回源失败。请先检查 CA 状态，再决定是否重试。"
     },
     "renew": {
       "start": "正在强制续期所有 SSL 证书...",
+      "fail_log": "无法创建临时续签诊断日志。",
+      "http01_hint": "若证书使用 webroot 验证，可在源站运行 ssl.sh --check-http01 --domain=你的域名，单独检查 HTTP-01，无需再次提交订单。",
       "fail": "续期失败。"
+    },
+    "http01": {
+      "invalid_domain": "请通过 --domain 指定有效域名。",
+      "fail_write": "无法在 ACME webroot 写入临时验证文件。",
+      "fail_dns": "DNS 查询失败",
+      "no_addresses": "该域名没有可用的 A 或 AAAA 记录。",
+      "pass": "HTTP-01 探针返回了预期内容",
+      "fail_response": "从本机访问 HTTP-01 路径未收到 HTTP 200 及预期内容"
     },
     "stop_renew": {
       "start": "正在停止续期指定的 SSL 证书...",
@@ -448,6 +493,7 @@
       "cmd_purge": "卸载 acme.sh 并删除相关目录",
       "cmd_issue": "签发/更新 SSL 证书",
       "cmd_renew": "强制续期所有 SSL 证书",
+      "cmd_check_http01": "检查 HTTP-01 验证目录是否可访问，不联系 CA",
       "cmd_stop_renew": "停止续期指定的 SSL 证书",
       "cmd_check_cron": "检查自动续期的定时任务设置",
       "cmd_info": "显示 SSL 证书信息",

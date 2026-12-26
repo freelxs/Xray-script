@@ -69,6 +69,8 @@ readonly TRAFFIC_PATH="${TOOL_DIR}/traffic.sh"  # 流量统计脚本
 readonly GEODATA_PATH="${TOOL_DIR}/geodata.sh"  # GeoData 更新脚本
 # 定义外部配置文件和脚本的路径
 readonly XRAY_CONFIG_PATH="/usr/local/etc/xray/config.json"    # Xray 最终配置文件路径
+readonly XRAY_SNI_SOCKET_DIR="/run/xray-script-sni"
+readonly XRAY_SNI_DROP_IN="/etc/systemd/system/xray.service.d/90-xray-script-sni.conf"
 readonly SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_DIR}/config.json" # 脚本主配置文件路径
 readonly ACME_PATH="${HOME}/.acme.sh/acme.sh"                  # ACME.sh 脚本路径
 
@@ -257,6 +259,7 @@ function cmd_exists() {
 #           4. 将验证通过的输入存储到 CONFIG_DATA 关联数组中。
 # 参数:
 #   $1: 配置项名称 (对应 read.sh 的参数，如 port, uuid, domain 等)
+#   $2: 另一侧的 SNI 域名（仅 domain / cdn 使用，可省略）
 # 返回值: 无 (直接修改全局变量 CONFIG_DATA)
 # =============================================================================
 function exec_read() {
@@ -298,15 +301,25 @@ function exec_read() {
             exec_check '--password' "${result}" || continue
             ;;
         target)
-            # 验证目标域名
+            # 监听端口和 REALITY 目标端口各自独立；serverNames 只使用域名。
             exec_check '--domain' "${result}" || continue
+            CONFIG_DATA['target_port']=443
+            if [[ "${result}" == *:* ]]; then
+                CONFIG_DATA['target_port']=$((10#${result#*:}))
+                result="${result%%:*}"
+            fi
             ;;
         only-change-domain)
             # 为仅更新域名选项设置默认值 'Y'
             result="${result:-Y}"
             ;;
         domain | cdn)
-            # 验证域名或 CDN 域名
+            # 两个域名必须能在 Nginx 的 SNI map 中指向不同的后端。
+            if sni_domains_conflict "${result}" "${2:-}"; then
+                printf '%b[%s]%b %s\n' "${YELLOW}" "$(jq -r '.title.warn' <<<"${I18N_DATA}")" "${NC}" \
+                    "$(jq -r '.handler.sni.duplicate_domain' <<<"${I18N_DATA}")" >&2
+                continue
+            fi
             exec_check '--dns' "${result}" || continue
             # 如果是 'domain' 选项，同时设置 CONFIG_DATA['target']
             [[ "$1" == 'domain' ]] && CONFIG_DATA['target']="${result}"
@@ -344,6 +357,12 @@ function exec_read() {
     done
     # 将最终的用户输入结果存储到 CONFIG_DATA 关联数组中
     CONFIG_DATA["$1"]="${result}"
+}
+
+function sni_domains_conflict() {
+    local LC_ALL=C # Nginx compares ASCII domain names case-insensitively.
+    local domain="${1%.}" peer="${2%.}"
+    [[ -n "${domain}" && "${domain,,}" == "${peer,,}" ]]
 }
 
 # =============================================================================
@@ -453,11 +472,161 @@ function ensure_nginx_support_files() {
     sync_missing_nginx_support_dir "${CONFIG_DIR}/nginx/conf/nginxconfig.io" "${NGINX_CONFIG_DIR}/nginxconfig.io" || return 1
 }
 
+# 只识别原样发布的文件，不迁移自定义配置或符号链接。
+function nginx_template_state() {
+    local relative="$1" old_digest="$2" digest
+    local path="${NGINX_CONFIG_DIR}/${relative}"
+    if [[ -f "${path}" && ! -L "${path}" && ! -L "${path%/*}" ]]; then
+        if cmp -s -- "${path}" "${CONFIG_DIR}/nginx/conf/${relative}"; then
+            echo 'current'
+            return
+        fi
+        digest="$(sha256sum <"${path}")" || return 1
+        if [[ "${digest%% *}" == "${old_digest}" ]]; then
+            echo 'legacy'
+            return
+        fi
+    fi
+    echo 'other'
+}
+
+function finish_nginx_template_migration() {
+    local status="$1" relative name path restore_failed=0
+
+    if (( status != 0 )); then
+        for relative in "${replaced[@]}"; do
+            name="${relative##*/}"
+            path="${NGINX_CONFIG_DIR}/${relative}"
+            if [[ ! -L "${path}" && ! -L "${path%/*}" ]]; then
+                cmp -s -- "${workdir}/${name}.bak" "${path}" && continue
+                if cmp -s -- "${source_dir}/${relative}" "${path}" &&
+                    cp -p -- "${workdir}/${name}.bak" "${workdir}/${name}.restore" &&
+                    mv -fT -- "${workdir}/${name}.restore" "${path}"; then
+                    continue
+                fi
+            fi
+            restore_failed=1
+        done
+        if (( ! restore_failed && reload_attempted )); then
+            nginx -t -c "${nginx_conf}" && systemctl reload nginx || restore_failed=1
+        fi
+        if (( restore_failed )); then
+            printf '%s %s\n' "$(jq -r '.handler.nginx.migration_restore_failed' <<<"${I18N_DATA}")" "${workdir}" >&2
+            exit "${status}"
+        fi
+        printf '%s\n' "$(jq -r '.handler.nginx.migration_failed' <<<"${I18N_DATA}")" >&2
+    fi
+
+    rm -rf -- "${workdir}"
+    exit "${status}"
+}
+
+function handler_migrate_nginx_templates() (
+    local nginx_conf="${NGINX_CONFIG_DIR}/nginx.conf"
+    [[ -f "${nginx_conf}" && ! -L "${NGINX_CONFIG_DIR}" ]] || return 0
+
+    # 与临时 HTTP-01 配置互斥，避免 nginx -t 误测到签发专用配置。
+    local nginx_config_fd
+    if ! { exec {nginx_config_fd}<"${NGINX_CONFIG_DIR}" && flock -n "${nginx_config_fd}"; }; then
+        _error "$(jq -r '.handler.nginx.migration_lock_failed' <<<"${I18N_DATA}")"
+    fi
+
+    local source_dir="${CONFIG_DIR}/nginx/conf"
+    local redirect='conf.d/redirect.conf' restrict='conf.d/restrict.conf' cloudreve='web/cloudreve.conf'
+    local redirect_state restrict_state cloudreve_state
+    local -a candidates=() replaced=()
+    # #45 修复前原版模板的 SHA-256（见 fdd3664）。
+    local -A legacy_digests=(
+        ["${redirect}"]='555cc97fadd2460a57af9568a0dd3db8fd6f337e59c260f44de3a5dc53fbbc69'
+        ["${restrict}"]='27cd22908cb20173ab95686c8e55784dde7355bde4bcb53c18d24b803abcd3ba'
+        ["${cloudreve}"]='622f6144839d6498952a9c11ed4b11c67a9cbaa5a77ce4b08dde3088b560fe6d'
+    )
+    redirect_state="$(nginx_template_state "${redirect}" "${legacy_digests[${redirect}]}")" || return 1
+    restrict_state="$(nginx_template_state "${restrict}" "${legacy_digests[${restrict}]}")" || return 1
+    cloudreve_state="$(nginx_template_state "${cloudreve}" "${legacy_digests[${cloudreve}]}")" || return 1
+
+    # 两个 HTTP 模板共同决定默认站点；任意一侧被自定义或删除时，不改这一对。
+    if [[ "${redirect_state}" == legacy || "${restrict_state}" == legacy ]]; then
+        if [[ "${redirect_state}" == other || "${restrict_state}" == other ]]; then
+            printf '%s\n' "$(jq -r '.handler.nginx.migration_http_skipped' <<<"${I18N_DATA}")" >&2
+        else
+            [[ "${redirect_state}" != legacy ]] || candidates+=("${redirect}")
+            [[ "${restrict_state}" != legacy ]] || candidates+=("${restrict}")
+        fi
+    fi
+    [[ "${cloudreve_state}" != legacy ]] || candidates+=("${cloudreve}")
+    (( ${#candidates[@]} )) || return 0
+
+    local relative name path digest workdir nginx_status=0 reload_attempted=0
+    systemctl is-active --quiet nginx || nginx_status=$?
+    if (( nginx_status != 0 && nginx_status != 3 )); then
+        _error "$(jq -r '.handler.nginx.migration_failed' <<<"${I18N_DATA}")"
+    fi
+    workdir="$(mktemp -d -- "${NGINX_CONFIG_DIR}/.template-migration.XXXXXXXX")" ||
+        _error "$(jq -r '.handler.nginx.migration_failed' <<<"${I18N_DATA}")"
+    trap 'finish_nginx_template_migration "$?"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    for relative in "${candidates[@]}"; do
+        name="${relative##*/}"
+        path="${NGINX_CONFIG_DIR}/${relative}"
+        # 备份并保留原文件的所有者、权限，再替换内容。
+        cp -pP -- "${path}" "${workdir}/${name}.bak" || return 1
+        [[ -f "${workdir}/${name}.bak" && ! -L "${workdir}/${name}.bak" ]] || return 1
+        digest="$(sha256sum <"${workdir}/${name}.bak")" || return 1
+        [[ "${digest%% *}" == "${legacy_digests[${relative}]}" ]] || return 1
+        cp -p -- "${workdir}/${name}.bak" "${workdir}/${name}.new" &&
+            cat -- "${source_dir}/${relative}" >"${workdir}/${name}.new" || return 1
+    done
+    for relative in "${candidates[@]}"; do
+        name="${relative##*/}"
+        path="${NGINX_CONFIG_DIR}/${relative}"
+        [[ ! -L "${path}" && ! -L "${path%/*}" ]] && cmp -s -- "${workdir}/${name}.bak" "${path}" || return 1
+        replaced+=("${relative}")
+        mv -fT -- "${workdir}/${name}.new" "${path}" || return 1
+    done
+
+    nginx -t -c "${nginx_conf}" || return 1
+    if (( nginx_status == 0 )); then
+        reload_attempted=1
+        systemctl reload nginx || return 1
+    fi
+    printf '%s\n' "$(jq -r '.handler.nginx.migration_success' <<<"${I18N_DATA}")" >&2
+)
+
+function get_sni_xray_socket_dir() {
+    # 保留已部署的旧布局，避免仅更新脚本后重建 Nginx 配置时切断现有代理。
+    if jq -e 'any(.inbounds[]?; ((.listen // "") | split(",")[0]) == "/dev/shm/nginx/nginx_to_xray_vision.sock")' \
+        "${XRAY_CONFIG_PATH}" >/dev/null 2>&1; then
+        printf '%s\n' /dev/shm/nginx
+    else
+        printf '%s\n' "${XRAY_SNI_SOCKET_DIR}"
+    fi
+}
+
+function configure_xray_sni_runtime() {
+    local source_path="${SCRIPT_XRAY_DIR}/xray-sni.conf"
+    if [[ "$1" == "${XRAY_SNI_SOCKET_DIR}" ]]; then
+        if ! cmp -s "${source_path}" "${XRAY_SNI_DROP_IN}"; then
+            mkdir -p "${XRAY_SNI_DROP_IN%/*}" || return
+            install -m 0644 "${source_path}" "${XRAY_SNI_DROP_IN}" || return
+        fi
+    elif [[ -f "${XRAY_SNI_DROP_IN}" ]]; then
+        rm -f -- "${XRAY_SNI_DROP_IN}" || return
+    else
+        return 0
+    fi
+    systemctl daemon-reload
+}
+
 function write_stream_config() {
     local target_path="$1"
     local source_config="${2:-${SCRIPT_CONFIG}}"
     local domain="$(echo "${source_config}" | jq -r '.nginx.domain')"
     local cdn_domain="$(echo "${source_config}" | jq -r '.nginx.cdn')"
+    local xray_socket_dir="$(get_sni_xray_socket_dir)"
     local site_domain=''
     local site_port=''
     local socket_name=''
@@ -477,7 +646,7 @@ function write_stream_config() {
         echo '    }'
         echo
         echo '    upstream nginx_to_xray_vision {'
-        echo '        server unix:/dev/shm/nginx/nginx_to_xray_vision.sock;'
+        printf '        server unix:%s/nginx_to_xray_vision.sock;\n' "${xray_socket_dir}"
         echo '    }'
         echo
         echo '    upstream cdn_to_nginx {'
@@ -643,7 +812,7 @@ function get_custom_site_json_by_index() {
 #   $4: outboundTag - 出站标签 (例如 "block", "warp")
 #   $5: position - (可选) 插入位置或相对于 target_tag 的位置 ("before", "after", 数字索引)
 #   $6: target_tag - (可选) 用于定位插入位置的参考规则标签
-# 返回值: 无 (直接修改 XRAY_CONFIG_PATH 文件)
+# 返回值: 修改内存中的 XRAY_CONFIG，由调用方写入文件。
 # =============================================================================
 function add_rule() {
     local rule_tag=$1     # 获取规则标签
@@ -705,8 +874,6 @@ function add_rule() {
             fi
         fi
     fi
-    # 将更新后的 Xray 配置写入文件
-    echo "${XRAY_CONFIG}" >"${XRAY_CONFIG_PATH}" && sleep 2
 }
 
 # =============================================================================
@@ -735,34 +902,8 @@ function handler_routing() {
     # 调用 exec_read 读取用户输入的规则值
     exec_read "${rule_tag}"
     # 调用 add_rule 将规则添加到 Xray 配置中
-    add_rule "${rule_tag}" "${rule_target}" "${XRAY_CONFIG[${rule_tag}]}" "${rule_type}"
-}
-
-# =============================================================================
-# 函数名称: handler_reset_script_config
-# 功能描述: 重置脚本配置文件 (config.json) 中指定部分的字段。
-#           1. 根据目标配置部分 (xray/nginx) 调用 reset_json_fields。
-#           2. 保留特定字段不变，其他字段清空。
-#           3. 将重置后的配置写回 SCRIPT_CONFIG_PATH 文件。
-# 参数:
-#   $1: TARGET_CONFIG - 目标配置部分 ("xray" 或 "nginx")，默认为 "xray"
-# 返回值: 无 (直接修改 SCRIPT_CONFIG 全局变量和 SCRIPT_CONFIG_PATH 文件)
-# =============================================================================
-function handler_reset_script_config() {
-    local TARGET_CONFIG="${1:-xray}" # 获取目标配置部分，默认为 xray
-    # 根据目标配置部分调用 reset_json_fields 进行重置
-    case "${TARGET_CONFIG,,}" in
-    xray)
-        # 重置 xray 部分，保留 version, warp, rules 字段
-        SCRIPT_CONFIG=$(reset_json_fields "${SCRIPT_CONFIG}" 'xray' 'version' 'warp' 'rules')
-        ;;
-    nginx)
-        # 重置 nginx 部分，保留 version, ca, ca_server 字段
-        SCRIPT_CONFIG=$(reset_json_fields "${SCRIPT_CONFIG}" 'nginx' 'version' 'ca' 'ca_server')
-        ;;
-    esac
-    # 将重置后的脚本配置写入文件
-    echo "${SCRIPT_CONFIG}" >"${SCRIPT_CONFIG_PATH}" && sleep 2
+    add_rule "${rule_tag}" "${rule_target}" "${XRAY_CONFIG[${rule_tag}]}" "${rule_type}" || return
+    echo "${XRAY_CONFIG}" >"${XRAY_CONFIG_PATH}" && sleep 2
 }
 
 function handler_ca_server() {
@@ -840,23 +981,250 @@ function handler_update_ocsp_config() {
     fi
 }
 
-# =============================================================================
-# 函数名称: handler_script_config
-# 功能描述: 处理并更新脚本配置文件 (config.json)。
-#           1. 打印配置更新提示。
-#           2. 调用 handler_reset_script_config 重置配置。
-#           3. 从 CONFIG_DATA 中获取或生成配置值。
-#           4. 根据配置标签 (tag) 更新不同的字段。
-#           5. 将更新后的配置写回 SCRIPT_CONFIG_PATH 文件。
-# 参数:
-#   $1: CONFIG_TAG - 配置标签 (例如 Vision, XHTTP, SNI 等)，默认从 CONFIG_DATA 获取
-# 返回值: 无 (直接修改 SCRIPT_CONFIG 全局变量和 SCRIPT_CONFIG_PATH 文件)
-# =============================================================================
+# mkcp-legacy 首次出现在 v26.6.1；不能仅凭旧核心接受未知 JSON 字段而放行。
+function require_mkcp_version() {
+    if [[ "$1" =~ ^v?([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})($|[.-]) ]]; then
+        local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+        if ((10#${major} > 26 || (10#${major} == 26 && (10#${minor} > 6 || (10#${minor} == 6 && 10#${patch} >= 1))))); then
+            return 0
+        fi
+    fi
+    _error "$(jq -r '.handler.xray.mkcp_version' <<<"${I18N_DATA}")"
+}
+
+function require_installed_mkcp_core() {
+    local version
+    read -r _ version _ <<<"$(xray version 2>/dev/null)"
+    require_mkcp_version "${version}"
+}
+
+# 一次调用取出 ML-KEM-768 的配对参数；不输出工具的原始内容或错误。
+function generate_mlkem_vless_pair() {
+    local output
+    output="$(LC_ALL=C xray vlessenc 2>/dev/null)" || return
+    jq -Rsec '
+        split("\n") as $lines
+        | [$lines | to_entries[] | select(.value == "Authentication: ML-KEM-768, Post-Quantum") | .key] as $matches
+        | select($matches | length == 1)
+        | $matches[0] as $i
+        | {
+            decryption: ($lines[$i+1] | capture("^\"decryption\": \"(?<value>mlkem768x25519plus\\.native\\.600s\\.[A-Za-z0-9_-]{86})\"$").value),
+            encryption: ($lines[$i+2] | capture("^\"encryption\": \"(?<value>mlkem768x25519plus\\.native\\.0rtt\\.[A-Za-z0-9_-]{1579})\"$").value)
+        }
+    ' <<<"${output}" 2>/dev/null
+}
+
+function sni_encryption_enabled() {
+    jq -e '.xray.sni_encryption != null' <<<"${SCRIPT_CONFIG}" >/dev/null
+}
+
+function require_sni_encryption_disabled() {
+    if sni_encryption_enabled; then
+        _error "$(jq -r '.handler.sni.encryption_disable_first' <<<"${I18N_DATA}")"
+    fi
+}
+
+function sni_encryption_path() {
+    jq -er '.xray.sni_encryption.path | select(test("^/pq-[a-f0-9]{32}/$"))' <<<"${SCRIPT_CONFIG}" 2>/dev/null
+}
+
+function add_sni_encryption_inbound() {
+    local socket_dir="$1" path listen mode=0600
+    path="$(sni_encryption_path)" || return
+    [[ "${socket_dir}" != '/dev/shm/nginx' ]] || mode=0666
+    listen="${socket_dir}/to_xray_xhttp_pq.sock,${mode}"
+    XRAY_CONFIG="$(printf '%s\n' "${XRAY_CONFIG}" "${SCRIPT_CONFIG}" | jq -es \
+        --arg listen "${listen}" --arg path "${path}" '
+        .[1].xray.sni_encryption as $state | .[0]
+        | select($state.uuid | test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"))
+        | select($state.decryption | test("^mlkem768x25519plus\\.native\\.600s\\.[A-Za-z0-9_-]{86}$"))
+        | select($state.encryption | test("^mlkem768x25519plus\\.native\\.0rtt\\.[A-Za-z0-9_-]{1579}$"))
+        | select(all(.inbounds[]; .tag != "VLESS-XHTTP-SNI-PQ"
+            and ((.listen // "" | split(",")[0]) != ($listen | split(",")[0]))
+            and all(.settings.clients[]?; .id != $state.uuid)
+            and ((.streamSettings.xhttpSettings.path // "" | sub("/$"; "") + "/") != $path)))
+        | .inbounds += [{
+            tag: "VLESS-XHTTP-SNI-PQ", listen: $listen, protocol: "vless",
+            settings: {clients: [{id: $state.uuid, email: "vless@xhttp.sni.pq", level: 0}], decryption: $state.decryption},
+            streamSettings: {network: "xhttp", xhttpSettings: {path: $path, mode: "auto"}},
+            sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
+        }]' 2>/dev/null)"
+}
+
+function sni_encryption_location() {
+    cat <<EOF_LOCATION
+    # xray-script: managed SNI encryption
+    location ^~ $1 {
+        grpc_pass                  grpc://unix:$2/to_xray_xhttp_pq.sock;
+        grpc_set_header Host       \$http_host;
+        client_max_body_size       0;
+        include                    nginxconfig.io/grpc.conf;
+        grpc_set_header Early-Data \$ssl_early_data;
+    }
+EOF_LOCATION
+}
+
+# 仅在脚本 CDN server 的开头插入；兼容原模板及保留其开头的自定义站点。
+# 移除时逐行核对原受管块，避免吞掉用户新增的指令。
+function render_sni_encryption_site() (
+    local site="$1" old_path="$2" new_path="$3" socket_dir="$4"
+    local line expected site_fd
+    exec {site_fd}<"${site}" || return
+    IFS= read -r -u "${site_fd}" line && [[ "${line}" == '# xray_script' ]] || return 1
+    IFS= read -r -u "${site_fd}" line && [[ "${line}" == 'server {' ]] || return 1
+    if [[ -n "${old_path}" ]]; then
+        while IFS= read -r expected; do
+            IFS= read -r -u "${site_fd}" line && [[ "${line}" == "${expected}" ]] || return 1
+        done < <(sni_encryption_location "${old_path}" "${socket_dir}")
+    fi
+    IFS= read -r -u "${site_fd}" line && [[ "${line}" == '    # h2' ]] || return 1
+    local listen
+    IFS= read -r -u "${site_fd}" listen && [[ "${listen}" =~ ^[[:blank:]]*listen[[:blank:]]+unix:/dev/shm/nginx/cdn_to_nginx\.sock[[:blank:]] ]] || return 1
+    printf '# xray_script\nserver {\n'
+    [[ -z "${new_path}" ]] || sni_encryption_location "${new_path}" "${socket_dir}" || return
+    printf '%s\n' "${line}" "${listen}"
+    cat <&"${site_fd}"
+)
+
+# 在目标所在目录原子替换，保留原所有者和权限（Xray 可能以非 root 身份运行）。
+function replace_sni_encryption_file() {
+    local source="$1" target="$2" temp
+    temp="$(mktemp -- "${target%/*}/.sni-encryption.XXXXXXXX")" || return
+    if cp -p -- "${source}" "${temp}" && mv -fT -- "${temp}" "${target}"; then
+        return 0
+    fi
+    rm -f -- "${temp}"
+    return 1
+}
+
+function finish_sni_encryption() {
+    local status="$1" key restore_failed=0
+    if (( status != 0 )); then
+        for key in "${changed[@]}"; do
+            replace_sni_encryption_file "${workdir}/${key}.bak" "${paths[${key}]}" || restore_failed=1
+        done
+        if (( restarted )); then
+            systemctl -q restart xray || restore_failed=1
+        fi
+        if (( reloaded )); then
+            systemctl -q reload nginx || restore_failed=1
+        fi
+        if (( restore_failed )); then
+            printf '%s %s\n' "$(jq -r '.handler.sni.encryption_restore_failed' <<<"${I18N_DATA}")" "${workdir}" >&2
+            return
+        fi
+        printf '%s\n' "$(jq -r '.handler.sni.encryption_failed' <<<"${I18N_DATA}")" >&2
+    fi
+    rm -rf -- "${workdir}"
+}
+
+function handler_sni_encryption() (
+    local action="$1" lock_fd
+    [[ "$action" == 'enable' || "$action" == 'disable' ]] || return 1
+    # 与证书签发、续签和模板迁移互斥。
+    if ! { exec {lock_fd}<"${NGINX_CONFIG_DIR}" && flock -n "${lock_fd}"; }; then
+        _error "$(jq -r '.handler.nginx.migration_lock_failed' <<<"${I18N_DATA}")"
+    fi
+    SCRIPT_CONFIG="$(jq -e 'select((.xray.tag // "" | ascii_downcase) == "sni")' "${SCRIPT_CONFIG_PATH}")" ||
+        _error "$(jq -r '.handler.sni.encryption_needs_sni' <<<"${I18N_DATA}")"
+    local old_path='' path='' pair uuid token cdn socket_dir
+    local xray_status=0 nginx_status=0
+    if sni_encryption_enabled; then
+        [[ "${action}" != 'enable' ]] || return 0
+        old_path="$(sni_encryption_path)" || return
+    else
+        [[ "${action}" != 'disable' ]] || return 0
+    fi
+    cdn="$(jq -er '.nginx.cdn | select(test("^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$"))' <<<"${SCRIPT_CONFIG}")" || return
+    local site="${NGINX_CONFIG_DIR}/sites-available/${cdn}.conf"
+    local enabled="${NGINX_CONFIG_DIR}/sites-enabled/${cdn}.conf"
+    [[ -L "${enabled}" && "${enabled}" -ef "${site}" ]] ||
+        _error "$(jq -r '.handler.sni.encryption_cdn_site' <<<"${I18N_DATA}")"
+    local -A paths=([site]="${site}" [xray]="${XRAY_CONFIG_PATH}" [script]="${SCRIPT_CONFIG_PATH}")
+    local key
+    for key in site xray script; do
+        [[ -f "${paths[${key}]}" && ! -L "${paths[${key}]}" ]] || return 1
+    done
+    systemctl -q is-active xray || xray_status=$?
+    systemctl -q is-active nginx || nginx_status=$?
+    if [[ "${action}" == 'enable' ]]; then
+        (( xray_status == 0 && nginx_status == 0 )) ||
+            _error "$(jq -r '.handler.sni.encryption_needs_sni' <<<"${I18N_DATA}")"
+    else
+        (( (xray_status == 0 || xray_status == 3) && (nginx_status == 0 || nginx_status == 3) )) || return 1
+    fi
+
+    local workdir restarted=0 reloaded=0
+    local -a changed=()
+    workdir="$(mktemp -d -- "${NGINX_CONFIG_DIR}/.sni-encryption.XXXXXXXX")" || return
+    trap 'finish_sni_encryption "$?"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    for key in site xray script; do
+        cp -p -- "${paths[${key}]}" "${workdir}/${key}.bak" &&
+            cp -p -- "${workdir}/${key}.bak" "${workdir}/${key}.new" || return 1
+    done
+    [[ "$(jq -e . "${workdir}/script.bak")" == "${SCRIPT_CONFIG}" ]] || return 1
+    socket_dir="$(get_sni_xray_socket_dir)" || return
+    XRAY_CONFIG="$(jq -e . "${workdir}/xray.bak")" || return
+    local socket="${socket_dir}/to_xray_xhttp_pq.sock"
+    if [[ "${action}" == 'enable' ]]; then
+        [[ ! -e "${socket}" && ! -L "${socket}" ]] ||
+            _error "$(jq -r '.handler.sni.encryption_config' <<<"${I18N_DATA}")"
+        pair="$(generate_mlkem_vless_pair)" || _error "$(jq -r '.handler.sni.encryption_keygen' <<<"${I18N_DATA}")"
+        uuid="$(exec_generate '--uuid')" && token="$(exec_generate '--uuid')" || return
+        path="/pq-${token//-/}/"
+        SCRIPT_CONFIG="$(printf '%s\n' "${SCRIPT_CONFIG}" "${pair}" | jq -es --arg uuid "${uuid}" --arg path "${path}" '
+            .[1] as $pair | .[0] | .xray.sni_encryption = ($pair + {uuid: $uuid, path: $path})
+        ')" || return
+        add_sni_encryption_inbound "${socket_dir}" || _error "$(jq -r '.handler.sni.encryption_config' <<<"${I18N_DATA}")"
+    else
+        SCRIPT_CONFIG="$(jq -e 'del(.xray.sni_encryption)' <<<"${SCRIPT_CONFIG}")" || return
+        XRAY_CONFIG="$(jq -e 'del(.inbounds[] | select(.tag == "VLESS-XHTTP-SNI-PQ"))' <<<"${XRAY_CONFIG}")" || return
+    fi
+    xray_accepts_json "${XRAY_CONFIG}" || _error "$(jq -r '.handler.sni.encryption_config' <<<"${I18N_DATA}")"
+
+    render_sni_encryption_site "${workdir}/site.bak" "${old_path}" "${path}" "${socket_dir}" >"${workdir}/site.new" ||
+        _error "$(jq -r '.handler.sni.encryption_cdn_site' <<<"${I18N_DATA}")"
+    printf '%s\n' "${XRAY_CONFIG}" >"${workdir}/xray.new" &&
+        printf '%s\n' "${SCRIPT_CONFIG}" >"${workdir}/script.new" && chmod go-rwx "${workdir}/script.new" || return 1
+
+    for key in site xray script; do
+        [[ ! -L "${paths[${key}]}" ]] && cmp -s -- "${workdir}/${key}.bak" "${paths[${key}]}" || return 1
+    done
+    changed+=(site)
+    replace_sni_encryption_file "${workdir}/site.new" "${site}" || return
+    nginx -t -c "${NGINX_CONFIG_DIR}/nginx.conf" || return
+    changed+=(xray)
+    replace_sni_encryption_file "${workdir}/xray.new" "${XRAY_CONFIG_PATH}" || return
+    if (( xray_status == 0 )); then
+        restarted=1
+        systemctl -q restart xray || return
+        if [[ "${action}" == 'enable' ]]; then
+            # Type=simple 的 systemd 服务可能在 Unix 监听就绪前返回成功。
+            local attempt
+            for ((attempt=0; attempt<50; attempt++)); do
+                [[ ! -S "${socket}" ]] || break
+                sleep 0.1
+            done
+            [[ -S "${socket}" ]] && systemctl -q is-active xray || return 1
+        fi
+    fi
+    if (( nginx_status == 0 )); then
+        reloaded=1
+        systemctl -q reload nginx || return
+    fi
+    changed+=(script)
+    replace_sni_encryption_file "${workdir}/script.new" "${SCRIPT_CONFIG_PATH}" || return
+    jq -r --arg action "${action}" '.handler.sni["encryption_" + $action + "d"]' <<<"${I18N_DATA}" >&2
+)
+
+# 在内存中准备新配置。mKCP 需在通过核心校验后才写入配置。
 function handler_script_config() {
     # 打印绿色的配置更新提示
     echo -e "${GREEN}[$(echo "$I18N_DATA" | jq -r '.title.config')]${NC} $(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.script.config_update")" >&2
-    # 重置脚本配置 (默认重置 xray 部分)
-    handler_reset_script_config
+    SCRIPT_CONFIG="$(reset_json_fields "${SCRIPT_CONFIG}" 'xray' 'version' 'warp' 'rules' | jq -e 'del(.xray.kcp_vless, .xray.sni_encryption)')" || return
     # 从 CONFIG_DATA 或生成器获取配置值
     # 获取配置标签
     local CONFIG_TAG="${1:-${CONFIG_DATA['tag']}}"
@@ -882,8 +1250,12 @@ function handler_script_config() {
     local XHTTP_PATH="${CONFIG_DATA['path']:-$(exec_generate '--path')}"
     # 获取或生成目标域名
     local TARGET_DOMAIN="${CONFIG_DATA['target']:-$(exec_generate '--target')}"
+    local TARGET_PORT="${CONFIG_DATA['target_port']:-443}"
     # 生成服务器名称列表
-    local SERVER_NAMES="$(exec_generate '--server-names' "${TARGET_DOMAIN}")"
+    local SERVER_NAMES
+    if [[ "${CONFIG_TAG,,}" != 'mkcp' ]]; then
+        SERVER_NAMES="$(exec_generate '--server-names' "${TARGET_DOMAIN}")"
+    fi
     # 获取 CDN 域名
     local CDN_DOMAIN="${CONFIG_DATA['cdn']}"
     # 获取或生成 Short IDs
@@ -916,9 +1288,13 @@ function handler_script_config() {
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg uuid "${FALLBACK_UUID}" '.xray.fallback = $uuid')"
         ;;
     mkcp)
-        # 为 mKCP 生成随机端口并更新 Seed
-        XRAY_PORT="$(exec_generate '--port')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg seed "${KCP_SEED}" '.xray.kcp = $seed')"
+        local vless_pair
+        require_installed_mkcp_core
+        vless_pair="$(generate_mlkem_vless_pair)" || _error "$(jq -r '.handler.xray.mkcp_keygen_failed' <<<"${I18N_DATA}")"
+        XRAY_PORT="${CONFIG_DATA['port']:-$(exec_generate '--port')}"
+        SCRIPT_CONFIG="$(printf '%s\n' "${SCRIPT_CONFIG}" "${vless_pair}" | jq -es --arg seed "${KCP_SEED}" '
+            .[1] as $pair | .[0] | .xray.kcp = $seed | .xray.kcp_vless = $pair
+        ')" || return
         ;;
     sni)
         # 更新 Fallback UUID
@@ -939,17 +1315,14 @@ function handler_script_config() {
     # 根据配置标签更新特定字段 (第四部分)
     case "${CONFIG_TAG,,}" in
     vision | xhttp | trojan | fallback | sni)
-        # 更新目标域名、服务器名称和 Short IDs
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg target "${TARGET_DOMAIN}" '.xray.target = $target')"
+        # 分别保存目标域名和端口，避免在 serverNames 中引入端口。
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg target "${TARGET_DOMAIN}" --argjson port "${TARGET_PORT}" '.xray.target = $target | .xray.target_port = $port')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --argjson serverNames "${SERVER_NAMES}" '.xray.serverNames = $serverNames')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --argjson shortIds "${SHORT_IDS}" '.xray.shortIds = $shortIds')"
         ;;
     esac
     # 更新配置标签和端口
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg tag "${CONFIG_TAG}" '.xray.tag = $tag')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --argjson port "${XRAY_PORT}" '.xray.port = $port')"
-    # 将更新后的脚本配置写入文件
-    echo "${SCRIPT_CONFIG}" >"${SCRIPT_CONFIG_PATH}" && sleep 2
+    SCRIPT_CONFIG="$(jq -e --arg tag "${CONFIG_TAG}" --argjson port "${XRAY_PORT}" '.xray.tag = $tag | .xray.port = $port' <<<"${SCRIPT_CONFIG}")"
 }
 
 # =============================================================================
@@ -992,7 +1365,8 @@ function handler_x25519_config() {
 #           4. 根据配置标签和参数替换模板中的占位符。
 #           5. 处理路由规则 (保留当前规则或重置并添加默认规则)。
 #           6. 将更新后的配置写回 XRAY_CONFIG_PATH 和 SCRIPT_CONFIG_PATH 文件。
-# 参数: 无
+# 参数:
+#   $1: previous_tag - 显式重配 mKCP 前的配置类型；由 SNI 切换时停用 Web 服务。
 # 返回值: 无 (直接修改 XRAY_CONFIG 全局变量和 XRAY_CONFIG_PATH/SCRIPT_CONFIG_PATH 文件)
 # =============================================================================
 function handler_xray_config() {
@@ -1006,6 +1380,7 @@ function handler_xray_config() {
     local TROJAN_PASSWORD="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.trojan')"        # 获取 Trojan 密码
     local KCP_SEED="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.kcp')"                  # 获取 mKCP Seed
     local TARGET_DOMAIN="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.target')"          # 获取目标域名
+    local TARGET_PORT="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.target_port // 443')" # 旧配置默认使用 443
     local SERVER_NAMES="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.serverNames')"      # 获取服务器名称
     local PRIVATE_KEY="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.privateKey')"        # 获取私钥
     local SHORT_IDS="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.shortIds')"            # 获取 Short IDs
@@ -1016,8 +1391,10 @@ function handler_xray_config() {
     local XRAY_RULES_AD="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.rules.ad')"        # 获取 ad 规则状态
     local XRAY_RULES="$(echo "${SCRIPT_CONFIG}" | jq -r '.rules')"                   # 获取路由规则
     local WARP_STATUS="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.warp')"              # 获取 WARP 状态
+    local xray_socket_dir=''
+    local mkcp_encrypted='n'
     # 加载对应配置标签的 Xray 配置模板
-    XRAY_CONFIG="$(jq '.' ${SCRIPT_XRAY_DIR}/${CONFIG_TAG}.json)"
+    XRAY_CONFIG="$(jq '.' "${SCRIPT_XRAY_DIR}/${CONFIG_TAG}.json")" || return
     # 如果配置标签不是 sni，则更新端口
     if [[ "${CONFIG_TAG,,}" != 'sni' ]]; then
         XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --argjson port "${XRAY_PORT}" '.inbounds[1].port = $port')"
@@ -1036,13 +1413,29 @@ function handler_xray_config() {
     # 根据配置标签更新特定字段 (第二部分)
     case "${CONFIG_TAG,,}" in
     mkcp)
-        # 更新 mKCP Seed
-        XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg seed "${KCP_SEED}" '.inbounds[1].streamSettings.kcpSettings.seed = $seed')"
+        if jq -e '.xray | has("kcp_vless")' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+            require_installed_mkcp_core
+            mkcp_encrypted='y'
+            XRAY_CONFIG="$(printf '%s\n' "${XRAY_CONFIG}" "${SCRIPT_CONFIG}" | jq -es '
+                .[1].xray as $state
+                | $state.kcp_vless as $pair
+                | select($state.kcp | type == "string" and length > 0)
+                | select([$pair.decryption, $pair.encryption] | all(type == "string" and startswith("mlkem768x25519plus.")))
+                | .[0].inbounds[1] |= (
+                    .settings.decryption = $pair.decryption
+                    | .streamSettings.finalmask.udp = [{type: "mkcp-legacy", settings: {value: $state.kcp}}]
+                )
+                | .[0]
+            ' 2>/dev/null)" || _error "$(jq -r '.handler.xray.mkcp_config_failed' <<<"${I18N_DATA}")"
+        else
+            # 不自动迁移现有 mKCP 配置。
+            XRAY_CONFIG="$(jq --arg seed "${KCP_SEED}" '.inbounds[1].streamSettings.kcpSettings.seed = $seed' <<<"${XRAY_CONFIG}")" || return
+        fi
         ;;
     vision | xhttp | trojan | fallback | sni)
         # 如果不是 sni 配置，更新 Reality 目标
         if [[ "${CONFIG_TAG,,}" != 'sni' ]]; then
-            XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg target "${TARGET_DOMAIN}:443" '.inbounds[1].streamSettings.realitySettings.target = $target')"
+            XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg target "${TARGET_DOMAIN}:${TARGET_PORT}" '.inbounds[1].streamSettings.realitySettings.target = $target')"
         fi
         # 更新 Reality 服务器名称、私钥和 Short IDs
         XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --argjson serverNames "${SERVER_NAMES}" '.inbounds[1].streamSettings.realitySettings.serverNames = $serverNames')"
@@ -1062,6 +1455,16 @@ function handler_xray_config() {
         XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg path "${XHTTP_PATH}" '.inbounds[2].streamSettings.xhttpSettings.path = $path')"
         ;;
     esac
+    if [[ "${CONFIG_TAG,,}" == 'sni' ]]; then
+        xray_socket_dir="$(get_sni_xray_socket_dir)"
+        if [[ "${xray_socket_dir}" == '/dev/shm/nginx' ]]; then
+            XRAY_CONFIG="$(jq '
+                .inbounds[1].listen = "/dev/shm/nginx/nginx_to_xray_vision.sock,0666"
+                | .inbounds[1].settings.fallbacks[0].dest = "/dev/shm/nginx/to_xray_xhttp.sock"
+                | .inbounds[2].listen = "/dev/shm/nginx/to_xray_xhttp.sock,0666"
+            ' <<< "${XRAY_CONFIG}")" || return
+        fi
+    fi
     # 处理路由规则
     case "${XRAY_RULES_STATUS}" in
     0)
@@ -1070,26 +1473,41 @@ function handler_xray_config() {
         ;;
     1)
         # 重置并添加默认路由规则
-        [[ "${XRAY_RULES_BT}" -eq 1 ]] && add_rule "bt" "protocol" "bittorrent" "block" 1
-        [[ "${XRAY_RULES_CN}" -eq 1 ]] && add_rule "cn-ip" "ip" "geoip:cn" "block" "after" "private-ip"
-        [[ "${XRAY_RULES_AD}" -eq 1 ]] && add_rule "ad-domain" "domain" "geosite:category-ads-all" "block"
+        if [[ "${XRAY_RULES_BT}" -eq 1 ]]; then
+            add_rule "bt" "protocol" "bittorrent" "block" 1 || return
+        fi
+        if [[ "${XRAY_RULES_CN}" -eq 1 ]]; then
+            add_rule "cn-ip" "ip" "geoip:cn" "block" "after" "private-ip" || return
+        fi
+        if [[ "${XRAY_RULES_AD}" -eq 1 ]]; then
+            add_rule "ad-domain" "domain" "geosite:category-ads-all" "block" || return
+        fi
         ;;
     esac
     # 处理 WARP 状态
     if [[ ${WARP_STATUS} -eq 1 ]]; then
-        # 获取 WARP 容器 IP
-        local container_ip="$(exec_docker '--obtain-container-ip')"
-        # 构造 WARP Socks 出站配置 JSON
-        local socks_config='[{"tag":"warp","protocol":"socks","settings":{"servers":[{"address":"'"${container_ip}"'","port":40001}]}}]'
-        # 将 WARP 出站配置添加到 Xray 配置中
-        XRAY_CONFIG=$(echo "${XRAY_CONFIG}" | jq --argjson socks_config "${socks_config}" '.outbounds += $socks_config')
+        add_warp_outbound || return
+    fi
+    if [[ "${mkcp_encrypted}" == 'y' ]]; then
+        xray_accepts_json "${XRAY_CONFIG}" \
+            || _error "$(jq -r '.handler.xray.mkcp_config_failed' <<<"${I18N_DATA}")"
+        if [[ "${1:-}" == 'sni' ]]; then
+            handler_sni_config || return
+        fi
+    elif [[ "${CONFIG_TAG,,}" == 'sni' ]] && sni_encryption_enabled; then
+        if ! add_sni_encryption_inbound "${xray_socket_dir}" || ! xray_accepts_json "${XRAY_CONFIG}"; then
+            _error "$(jq -r '.handler.sni.encryption_config' <<<"${I18N_DATA}")"
+        fi
+    elif [[ ${WARP_STATUS} -eq 1 ]]; then
+        validate_warp_xray_config || return
     fi
     # 获取更新后的路由规则
     XRAY_RULES="$(echo "${XRAY_CONFIG}" | jq '.routing.rules')"
     # 更新脚本配置中的路由规则
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --argjson rules "${XRAY_RULES}" '.rules = $rules')"
     # 将更新后的脚本配置和 Xray 配置写入文件
-    echo "${SCRIPT_CONFIG}" >"${SCRIPT_CONFIG_PATH}" && sleep 2
+    configure_xray_sni_runtime "${xray_socket_dir}" || return
+    persist_script_config || return
     echo "${XRAY_CONFIG}" >"${XRAY_CONFIG_PATH}" && sleep 2
 }
 
@@ -1143,7 +1561,7 @@ function handler_read_xray_config() {
         # 如果 CA 邮箱为空，则读取邮箱
         [[ -z "${CA_EMAIL}" ]] && exec_read 'email'
         exec_read 'domain' # 读取域名
-        exec_read 'cdn'    # 读取 CDN
+        exec_read 'cdn' "${CONFIG_DATA['domain']}" # 不得与本次输入的 REALITY 域名相同
         ;;
     esac
     # 根据配置标签读取特定参数 (第四部分)
@@ -1160,34 +1578,30 @@ function handler_read_xray_config() {
 # 函数名称: handler_sni_config
 # 功能描述: 处理 SNI 配置相关的特殊操作。
 #           1. 根据当前配置标签决定是否需要停止相关服务。
-#           2. 如果是 SNI 配置，则调用 handler_web 配置 Web 服务。
-# 参数:
-#   $1: web - Web 服务类型 (normal, v3, v4)
+#           2. 如果是 SNI 配置，则配置 Nginx 站点和证书。
+# 参数: 无
 # 返回值: 无 (通过调用其他函数执行操作)
 # =============================================================================
 function handler_sni_config() {
     # 从脚本配置中读取当前配置标签
     local CONFIG_TAG="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag')"
-    local web="${1}" # 获取 Web 服务类型参数
     # 根据当前配置标签执行不同操作
     case "${CONFIG_TAG,,}" in
     mkcp | vision | xhttp | trojan | fallback)
         # 对于非 SNI 配置，停止 Cloudreve 和 Nginx 服务
         handler_cloudreve_v3 'stop'
         handler_cloudreve_v4 'stop'
-        handler_nginx_stop
+        handler_nginx_stop || true # Nginx 可能未安装或已停用
         ;;
     sni)
         # 为域名和 CDN 配置 Nginx 和 SSL
-        handler_change_domain 'domain' 'n'
-        handler_change_domain 'cdn' 'n'
+        handler_change_domain 'domain' 'n' || return
+        handler_change_domain 'cdn' 'n' || return
         if (( $(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.custom_sites // [] | length') > 0 )); then
             echo -e "${GREEN}[$(echo "$I18N_DATA" | jq -r '.title.info')]${NC} $(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.custom_sites.syncing")" >&2
             sync_custom_sites_config "${SCRIPT_CONFIG}" || _error "failed to sync custom sites"
             rebuild_stream_config "${SCRIPT_CONFIG}"
         fi
-        # 对于 SNI 配置，调用 handler_web 配置 Web 服务
-        handler_web "${web}"
         ;;
     esac
 }
@@ -1424,36 +1838,31 @@ function handler_custom_sites() {
 }
 
 # =============================================================================
-# 函数名称: handler_xray_version
-# 功能描述: 处理 Xray 版本配置。
-#           1. 根据输入参数确定 Xray 版本。
-#           2. 从 GitHub API 获取最新版本或自定义版本。
-#           3. 将版本信息更新到脚本配置中。
+# 函数名称: resolve_xray_version
+# 功能描述: 解析 Xray 版本，不修改脚本配置。
 # 参数:
-#   $1: xray_version - 版本指定 ("latest", "custom", 或具体版本号)，默认为 release
-# 返回值: 无 (直接修改 CONFIG_DATA 和 SCRIPT_CONFIG 全局变量)
+#   $1: xray_version - "latest"、"release"、"custom" 或具体版本号
 # =============================================================================
-function handler_xray_version() {
-    local xray_version="$1" # 获取版本指定参数
-    # 根据版本指定参数确定具体版本
-    case "${xray_version,,}" in
+function resolve_xray_version() {
+    local requested_version="$1"
+    local response version
+    case "${requested_version,,}" in
     latest)
-        # 获取最新的 Xray 版本
-        CONFIG_DATA['version']="$(github_api_json "https://api.github.com/repos/XTLS/Xray-core/releases" | jq -r '.[0].tag_name')"
+        response="$(github_api_json "https://api.github.com/repos/XTLS/Xray-core/releases")" || return
+        version="$(jq -er '.[0].tag_name' <<<"${response}")" || return
+        ;;
+    release)
+        response="$(github_api_json "https://api.github.com/repos/XTLS/Xray-core/releases/latest")" || return
+        version="$(jq -er '.tag_name' <<<"${response}")" || return
         ;;
     custom)
-        # 读取用户自定义的版本
-        exec_read 'version'
+        exec_read 'version' || return
+        version="${CONFIG_DATA['version']}"
         ;;
-    *)
-        # 获取最新的 release 版本
-        CONFIG_DATA['version']="$(github_api_json "https://api.github.com/repos/XTLS/Xray-core/releases/latest" | jq -r '.tag_name')"
-        ;;
+    *) version="${requested_version}" ;;
     esac
-    # 更新脚本配置中的 Xray 版本
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg xray "${CONFIG_DATA['version']}" '.xray.version = $xray')"
-    # 将更新后的脚本配置写入文件
-    echo "${SCRIPT_CONFIG}" >"${SCRIPT_CONFIG_PATH}" && sleep 2
+    [[ "${version}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][[:alnum:]]+)*$ ]] || return 1
+    printf '%s\n' "v${version#v}"
 }
 
 # =============================================================================
@@ -1484,43 +1893,78 @@ function handler_change_xray_port() {
     esac
 
     # 更新脚本配置中的 Xray 端口
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --argjson port "${XRAY_PORT}" '.xray.port = $port')"
-    # 将更新后的脚本配置写入文件
-    echo "${SCRIPT_CONFIG}" >"${SCRIPT_CONFIG_PATH}" && sleep 2
+    SCRIPT_CONFIG="$(jq -e --argjson port "${XRAY_PORT}" '.xray.port = $port' <<<"${SCRIPT_CONFIG}")"
 }
 
 # =============================================================================
 # 函数名称: handler_install
 # 功能描述: 安装 Xray 核心。
-#           1. 确定要安装的 Xray 版本。
-#           2. 检查系统中是否已安装 Xray。
-#           3. 如果未安装或强制安装，则从 Xray-install 脚本安装。
+#           1. 普通配置操作跳过已安装的 Xray；升级保留已有 systemd 单元。
+#           2. 仅在 Xray-install 成功后记录版本。
 # 参数:
 #   $1: xray_version - (可选) 要安装的 Xray 版本
 #   $2: force_install - (可选) 是否强制安装 ('y' 表示强制)，默认为 'n'
-# 返回值: 无 (通过调用外部脚本执行安装)
+#   $3: profile - (可选) mkcp 表示安装前检查 mKCP 所需的版本
+# 返回值: 安装或写入版本失败时返回非零状态。
 # =============================================================================
 function handler_install() {
-    local xray_version="$1"       # 获取版本参数
-    local force_install="${2:-n}" # 获取强制安装参数，默认为 'n'
-    # 如果提供了版本参数，则处理版本配置
-    if [[ -n "${xray_version}" ]]; then
-        handler_xray_version "${xray_version}"
-    else
-        # 否则从脚本配置中读取版本
-        CONFIG_DATA['version']="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version')"
+    local requested_version="${1:-}"
+    local force_install="${2:-n}"
+    local profile="${3:-}"
+    local version
+    local migrate_warp='n' restart_xray='n' hold_restart='n'
+    # 钉扎的 install-release.sh 接受 -u/--install-user 与 --no-update-service，
+    # 但不接受上游新安装器的 --manually-restart-later。
+    local -a install_args=(install -u root)
+    if [[ "${profile}" == 'mkcp' ]]; then
+        require_sni_encryption_disabled
     fi
-    # 检查 Xray 命令是否存在，或是否强制安装
-    if ! cmd_exists 'xray' || [[ "${force_install}" != n ]]; then
-        local xray_tag="${CONFIG_DATA['version']}"
-        # 版本号会原样传给钉扎的安装脚本。空值、null 或以 - 开头都不能传。
-        if [[ ! "${xray_tag}" =~ ^v?[0-9][0-9A-Za-z._+-]*$ ]]; then
-            _error "invalid Xray version: ${xray_tag}"
+
+    if cmd_exists 'xray' || [[ -f '/etc/systemd/system/xray.service' ]]; then
+        if cmd_exists 'xray' && [[ "${force_install}" == 'n' ]]; then
+            if [[ "${profile}" == 'mkcp' ]]; then
+                require_installed_mkcp_core
+            fi
+            return 0
         fi
-        # 钉扎的 install-release.sh 接受 -u/--install-user。上游 main 已删除该参数，
-        # 旧树用 bash -c "..." @ install -u root 调用时会打印 "@: unknown option -- -"。
-        run_xray_install install -u root --version "${xray_tag}"
+        install_args+=(--no-update-service)
     fi
+
+    if [[ -z "${requested_version}" ]]; then
+        requested_version="$(jq -r '.xray.version // empty' <<<"${SCRIPT_CONFIG}")" || return
+    fi
+    version="$(resolve_xray_version "${requested_version:-release}")" || _error "failed to resolve Xray version"
+    # 版本号会原样传给钉扎的安装脚本。空值、null 或以 - 开头都不能传。
+    if [[ ! "${version}" =~ ^v?[0-9][0-9A-Za-z._+-]*$ ]]; then
+        _error "invalid Xray version: ${version}"
+    fi
+    if sni_encryption_enabled && ! sort -V -C <<<"$(printf '%s\n' 25.9.5 "${version#v}")"; then
+        require_sni_encryption_disabled
+    fi
+    if [[ "${profile}" == 'mkcp' ]]; then
+        require_mkcp_version "${version}"
+        # 升级既有核心时，先停掉仍使用旧配置的进程，避免钉扎安装器提前拉起。
+        hold_restart='y'
+    elif cmd_exists 'xray' && warp_is_enabled; then
+        hold_restart='y'
+        migrate_warp='y'
+        if systemctl -q is-active xray; then
+            restart_xray='y'
+        fi
+    fi
+    if [[ "${hold_restart}" == 'y' ]] && systemctl -q is-active xray; then
+        systemctl -q stop xray || return
+    fi
+    run_xray_install "${install_args[@]}" --version "${version}"
+
+    if [[ "${migrate_warp}" == 'y' ]]; then
+        prepare_warp_config || return
+        if [[ "${restart_xray}" == 'y' ]]; then
+            systemctl -q restart xray || return
+        fi
+    fi
+    SCRIPT_CONFIG="$(jq --arg version "${version}" '.xray.version = $version' <<<"${SCRIPT_CONFIG}")" || return
+    persist_script_config
 }
 
 # =============================================================================
@@ -1530,6 +1974,7 @@ function handler_install() {
 # 返回值: 无 (通过调用外部脚本执行卸载)
 # =============================================================================
 function handler_purge() {
+    require_sni_encryption_disabled
     # 调用 Xray-install 脚本进行卸载 (带 --purge 参数)
     run_xray_install remove --purge
     # 重置 xray 字段
@@ -1550,7 +1995,10 @@ function handler_purge() {
 # =============================================================================
 function handler_start() {
     # 检查 Xray 服务是否活跃，如果不活跃则启动
-    systemctl -q is-active xray || systemctl -q start xray
+    if ! systemctl -q is-active xray; then
+        prepare_warp_config || return
+        systemctl -q start xray || return
+    fi
     # 检查 Xray 服务是否已启用，如果未启用则启用
     systemctl -q is-enabled xray || systemctl -q enable xray
 }
@@ -1583,8 +2031,9 @@ function handler_stop() {
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
 function handler_restart() {
-    # 检查 Xray 服务是否活跃，如果活跃则重启，否则启动
-    systemctl -q is-active xray && systemctl -q restart xray || systemctl -q start xray
+    prepare_warp_config || return
+    # systemctl restart 也会启动尚未运行的服务。
+    systemctl -q restart xray || return
     # 检查 Xray 服务是否已启用，如果未启用则启用
     systemctl -q is-enabled xray || systemctl -q enable xray
 }
@@ -1620,7 +2069,7 @@ function handler_traffic() {
 #           4. 如果存在则移除，如果不存在则添加，并立即执行一次更新。
 # 参数:
 #   $1: IS_QUICK - 是否为快速模式 (1 表示是, 0 表示否)，默认为 0
-# 返回值: 无 (通过 crontab 命令管理任务，调用 geodata.sh 执行更新)
+# 返回值: 定时任务设置或 GeoData 更新失败时返回非零状态。
 # =============================================================================
 function handler_geodata_cron() {
     local IS_QUICK="${1:-0}" # 获取快速模式参数，默认为 0
@@ -1628,26 +2077,26 @@ function handler_geodata_cron() {
     local XRAY_STATUS="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version')"
     # 如果 Xray 已安装
     if ! [[ -z "${XRAY_STATUS}" ]]; then
-        # 如果是快速模式
+        # 非快速模式下，已有定时任务时执行关闭操作。
         if (("${IS_QUICK}" == 0)) && crontab -l | grep -q "${GEODATA_PATH}"; then
             # 移除现有的 GeoData Cron 任务
-            crontab -l | grep -v "${GEODATA_PATH}" | crontab -
+            crontab -l | grep -v "${GEODATA_PATH}" | crontab - || return
             # 打印关闭 Cron 任务的提示
             echo -e "${GREEN}[$(echo "$I18N_DATA" | jq -r '.title.tip')] ${NC}$(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.geodata.close_cron")" >&2
         else
             # 设置 geodata.sh 脚本为可执行
-            chmod a+x "${GEODATA_PATH}"
+            chmod a+x "${GEODATA_PATH}" || return
             # 添加新的 GeoData Cron 任务 (每天 6:30 执行)
             (
                 crontab -l 2>/dev/null
                 echo "30 6 * * * ${GEODATA_PATH} >/dev/null 2>&1"
-            ) | awk '!x[$0]++' | crontab -
+            ) | awk '!x[$0]++' | crontab - || return
+            # 定时任务已启用，与本次下载结果无关。
+            echo -e "${GREEN}[$(echo "$I18N_DATA" | jq -r '.title.tip')] ${NC}$(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.geodata.open_cron")" >&2
             # 打印开启 Cron 任务的提示
             echo -e "${GREEN}[$(echo "$I18N_DATA" | jq -r '.title.tip')] ${NC}$(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.geodata.update")" >&2
             # 立即执行一次 GeoData 更新
-            ${GEODATA_PATH}
-            # 打印已开启 Cron 任务的提示
-            echo -e "${GREEN}[$(echo "$I18N_DATA" | jq -r '.title.tip')] ${NC}$(echo "$I18N_DATA" | jq -r ".${CUR_FILE}.geodata.open_cron")" >&2
+            "${GEODATA_PATH}"
         fi
     fi
 }
@@ -1668,6 +2117,83 @@ function handler_docker() {
     fi
 }
 
+function warp_is_enabled() {
+    jq -e '.xray.warp == 1 or .xray.warp == "1"' <<<"${SCRIPT_CONFIG}" >/dev/null
+}
+
+function xray_accepts_json() {
+    xray run -test -format json -c stdin: <<<"$1" >/dev/null 2>&1
+}
+
+function validate_warp_xray_config() {
+    xray_accepts_json "${XRAY_CONFIG}" \
+        || _error "$(jq -r '.handler.warp.config_failed' <<<"${I18N_DATA}")"
+}
+
+# 选择当前二进制真正支持的格式，而不是依赖脚本记录的版本号。
+# 上游 #7505 删除旧 servers 格式；较老核心只认识 servers。
+function format_warp_outbound() {
+    local address="${1:-}" probe format='legacy'
+    probe="$(jq -nc '{outbounds: [{protocol: "socks", settings: {address: "127.0.0.1", port: 40001}}]}')" || return
+    if xray_accepts_json "${probe}"; then
+        format='flat'
+    fi
+    XRAY_CONFIG="$(jq -e --arg format "${format}" --arg address "${address}" '
+        def settings($endpoint):
+            if $format == "flat" then $endpoint else {servers: [$endpoint]} end;
+        def simple_endpoint:
+            type == "object" and keys == ["address", "port"]
+            and (.address | type == "string" and length > 0)
+            and (.port | type == "number" and . == floor and . >= 1 and . <= 65535);
+        if $address != "" then
+            if any(.outbounds[]?; .tag == "warp") then error("duplicate warp outbound")
+            else .outbounds += [{tag: "warp", protocol: "socks", settings: settings({address: $address, port: 40001})}]
+            end
+        elif ([.outbounds[]? | select(.tag == "warp")] | length) == 1 then
+            # 只转换脚本生成的单端点格式，不丢弃自定义字段或认证参数。
+            (.outbounds[] | select(.tag == "warp" and .protocol == "socks") | .settings) |= (
+                if type == "object" and keys == ["servers"]
+                    and (.servers | type == "array" and length == 1 and (.[0] | simple_endpoint))
+                then settings(.servers[0])
+                elif simple_endpoint then settings(.)
+                else . end
+            )
+        else . end
+    ' <<<"${XRAY_CONFIG}")" || _error "$(jq -r '.handler.warp.config_failed' <<<"${I18N_DATA}")"
+
+    if [[ "${format}" == 'flat' ]] && jq -e 'any(.outbounds[]?;
+        .tag == "warp" and .protocol == "socks"
+        and (.settings | objects | has("servers") and (.address | type != "string" or length == 0))
+    )' <<<"${XRAY_CONFIG}" >/dev/null; then
+        # 删除 servers 的核心会静默忽略这个字段，即使 run -test 成功也无法连接。
+        # 给 servers 传入错误类型：仍识别该字段的核心会拒绝，忽略它的核心会接受。
+        probe="$(jq -c '.outbounds[0].settings.servers = false' <<<"${probe}")" || return
+        if xray_accepts_json "${probe}"; then
+            _error "$(jq -r '.handler.warp.custom_legacy' <<<"${I18N_DATA}")"
+        fi
+    fi
+}
+
+function add_warp_outbound() {
+    local container_ip
+    if ! container_ip="$(exec_docker '--obtain-container-ip')" || [[ ! "${container_ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        _error "$(jq -r '.handler.warp.container_ip_failed' <<<"${I18N_DATA}")"
+    fi
+    format_warp_outbound "${container_ip}"
+}
+
+function prepare_warp_config() {
+    warp_is_enabled || return 0
+    local current_config
+    current_config="$(jq -e '.' "${XRAY_CONFIG_PATH}")" || return
+    XRAY_CONFIG="${current_config}"
+    format_warp_outbound || return
+    validate_warp_xray_config || return
+    if [[ "${XRAY_CONFIG}" != "${current_config}" ]]; then
+        printf '%s\n' "${XRAY_CONFIG}" >"${XRAY_CONFIG_PATH}" || return
+    fi
+}
+
 # =============================================================================
 # 函数名称: handler_warp
 # 功能描述: 管理 WARP (WireGuard) 配置。
@@ -1685,28 +2211,26 @@ function handler_warp() {
     # 从脚本配置中读取当前 WARP 状态
     local WARP_STATUS="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.warp')"
     # 从 Xray 配置文件加载配置
-    XRAY_CONFIG="$(jq '.' "${XRAY_CONFIG_PATH}")"
+    XRAY_CONFIG="$(jq -e '.' "${XRAY_CONFIG_PATH}")" || return
     # 如果 WARP 已启用 (状态为 1)
     if [[ ${WARP_STATUS} -eq 1 ]]; then
         WARP_STATUS=0 # 设置状态为禁用
-        # 调用 docker.sh 禁用 WARP 容器
-        exec_docker '--disable-warp'
         # 从 Xray 配置中删除 WARP 出站和相关路由规则
-        XRAY_CONFIG=$(echo "${XRAY_CONFIG}" | jq 'del(.outbounds[] | select(.tag == "warp")) | del(.routing.rules[] | select(.outboundTag == "warp"))')
+        XRAY_CONFIG="$(jq 'del(.outbounds[]? | select(.tag == "warp")) | del(.routing.rules[]? | select(.outboundTag == "warp"))' <<<"${XRAY_CONFIG}")" || return
+        validate_warp_xray_config || return
+        exec_docker '--disable-warp'
     else
         WARP_STATUS=1 # 设置状态为启用
         # 调用 docker.sh 构建并启用 WARP 容器
         exec_docker '--build-warp'
-        local container_ip="$(exec_docker '--enable-warp')" # 获取 WARP 容器 IP
-        # 构造 WARP Socks 出站配置 JSON
-        local socks_config='[{"tag":"warp","protocol":"socks","settings":{"servers":[{"address":"'"${container_ip}"'","port":40001}]}}]'
-        # 将 WARP 出站配置添加到 Xray 配置中
-        XRAY_CONFIG=$(echo "${XRAY_CONFIG}" | jq --argjson socks_config "${socks_config}" '.outbounds += $socks_config')
+        exec_docker '--enable-warp' >/dev/null
+        add_warp_outbound || return
+        validate_warp_xray_config || return
     fi
     # 更新脚本配置中的 WARP 状态
-    SCRIPT_CONFIG=$(echo "${SCRIPT_CONFIG}" | jq --arg warp "${WARP_STATUS}" '.xray.warp = $warp')
+    SCRIPT_CONFIG="$(jq --arg warp "${WARP_STATUS}" '.xray.warp = $warp | if $warp == "0" then del(.rules[]? | select(.outboundTag == "warp")) else . end' <<<"${SCRIPT_CONFIG}")" || return
     # 将更新后的脚本配置和 Xray 配置写入文件
-    echo "${SCRIPT_CONFIG}" >"${SCRIPT_CONFIG_PATH}" && sleep 2
+    persist_script_config || return
     echo "${XRAY_CONFIG}" >"${XRAY_CONFIG_PATH}" && sleep 2
 }
 
@@ -1787,6 +2311,7 @@ function handler_nginx_update() {
 # 返回值: 无 (通过调用 nginx.sh 脚本执行卸载)
 # =============================================================================
 function handler_nginx_purge() {
+    require_sni_encryption_disabled
     # 调用 nginx.sh 脚本卸载 Nginx
     bash "${NGINX_PATH}" --purge
     # 重置 nginx 字段
@@ -1877,8 +2402,7 @@ function handler_nginx_stop() {
 # =============================================================================
 function handler_nginx_restart() {
     ensure_nginx_support_files || return 1
-    # 检查 nginx 服务是否活跃，如果活跃则重启，否则启动
-    systemctl -q is-active nginx && systemctl -q restart nginx || systemctl -q start nginx
+    systemctl -q restart nginx || return
     # 检查 nginx 服务是否已启用，如果未启用则启用
     systemctl -q is-enabled nginx || systemctl -q enable nginx
 }
@@ -1928,47 +2452,61 @@ function handler_change_domain() {
     local stop_cert_service="${2:-y}"
     # 从脚本配置中获取旧域名
     local old_domain="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx[$key]')"
-    ensure_nginx_support_files || _error "failed to sync nginx support files"
+    local peer_key='domain' peer_domain
+    [[ "${target_domain}" == 'domain' ]] && peer_key='cdn'
+    peer_domain=$(jq -r --arg key "${peer_key}" '.nginx[$key] // empty' <<<"${SCRIPT_CONFIG}")
     # 如果 CONFIG_DATA 中没有新域名，且 stop_cert_service 为 "y"，则读取用户输入
     if [[ -z "${CONFIG_DATA["${target_domain}"]}" && "${stop_cert_service}" == "y" ]]; then
         [[ "${old_domain}" ]] && exec_read 'only-change-domain'
-        exec_read "${target_domain}"
+        exec_read "${target_domain}" "${peer_domain}"
     else
         CONFIG_DATA["${target_domain}"]="${old_domain}"
     fi
-    # 备份旧域名的 Nginx 配置文件
-    [[ -e ${NGINX_CONFIG_DIR}/modules-enabled/stream.conf ]] && cp -f ${NGINX_CONFIG_DIR}/modules-enabled/stream.conf ${SCRIPT_CONFIG_DIR}/stream.conf
+    if sni_domains_conflict "${CONFIG_DATA["${target_domain}"]}" "${peer_domain}"; then
+        _error "$(jq -r '.handler.sni.duplicate_domain' <<<"${I18N_DATA}")"
+    fi
+    ensure_nginx_support_files || _error "failed to sync nginx support files"
+    # 证书签发失败时，ssl.sh 要能重载原配置。签发成功前不启用引用新证书的站点，
+    # 也不删除仍在服务的旧站点。
+    local new_domain="${CONFIG_DATA["${target_domain}"]}"
+    local site_template="${CONFIG_DIR}/nginx/conf/sites-available/${target_domain}.example.com.conf"
+    local new_site="${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"
+    local pq_site='' pq_path socket_dir
+    socket_dir="$(get_sni_xray_socket_dir)" || return
+    if [[ "${target_domain}" == 'cdn' ]] && sni_encryption_enabled; then
+        pq_path="$(sni_encryption_path)" || return
+        if [[ "${CONFIG_DATA['only-change-domain'],,}" == 'y' ]]; then
+            # 仅更换域名时沿用原站点，同时确认受管入口会被保留。
+            render_sni_encryption_site "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" \
+                "${pq_path}" "${pq_path}" "${socket_dir}" >/dev/null ||
+                _error "$(jq -r '.handler.sni.encryption_cdn_site' <<<"${I18N_DATA}")"
+        else
+            pq_site="$(render_sni_encryption_site "${site_template}" '' "${pq_path}" "${socket_dir}")" || return
+        fi
+    fi
+    exec_ssl '--issue' "--domain=${new_domain}" || _error "failed to issue certificate for ${new_domain}"
+
     if [[ -e ${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf ]]; then
         cp -f ${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf ${SCRIPT_CONFIG_DIR}/${old_domain}.conf
         # 删除旧域名的 Nginx 配置文件
         rm -rf ${NGINX_CONFIG_DIR}/sites-{available,enabled}/${old_domain}.conf
     fi
     # 复制站点配置模板到 available 目录
-    cp -f "${CONFIG_DIR}/nginx/conf/sites-available/${target_domain}.example.com.conf" "${NGINX_CONFIG_DIR}/sites-available/${CONFIG_DATA["${target_domain}"]}.conf"
+    if [[ -n "${pq_site}" ]]; then
+        printf '%s\n' "${pq_site}" >"${new_site}" || return
+    else
+        cp -f -- "${site_template}" "${new_site}" || return
+    fi
+    if [[ "${socket_dir}" == '/dev/shm/nginx' ]]; then
+        sed -i "s|${XRAY_SNI_SOCKET_DIR}/to_xray_xhttp.sock|/dev/shm/nginx/to_xray_xhttp.sock|" \
+            "${NGINX_CONFIG_DIR}/sites-available/${CONFIG_DATA["${target_domain}"]}.conf" || return
+    fi
     # 替换配置文件中的 example.com 为实际域名
     sed -i "s|example.com|${CONFIG_DATA["${target_domain}"]}|g" "${NGINX_CONFIG_DIR}/sites-available/${CONFIG_DATA["${target_domain}"]}.conf"
     # 替换配置文件中的 /yourpath 为 xhttp path
     sed -i "s|/yourpath|${XHTTP_PATH}|g" "${NGINX_CONFIG_DIR}/sites-available/${CONFIG_DATA["${target_domain}"]}.conf"
     # 创建从 available 到 enabled 的软链接
     ln -sf "${NGINX_CONFIG_DIR}/sites-available/${CONFIG_DATA["${target_domain}"]}.conf" "${NGINX_CONFIG_DIR}/sites-enabled/${CONFIG_DATA["${target_domain}"]}.conf"
-    # 为新域名申请 SSL 证书
-    if exec_ssl '--issue' --domain=${CONFIG_DATA["${target_domain}"]}; then
-        # 如果旧域名存在
-        if [[ -n "${old_domain}" && "${stop_cert_service}" == "y" ]] && exec_ssl '--status' --domain=${old_domain}; then
-            # 停止旧域名的证书续签
-            exec_ssl '--stop-renew' --domain=${old_domain}
-        fi
-    else
-        # 删除新配置
-        rm -rf ${NGINX_CONFIG_DIR}/sites-{available,enabled}/${CONFIG_DATA["${target_domain}"]}.conf
-        # 恢复备份的 Nginx 配置文件
-        mv -f ${SCRIPT_CONFIG_DIR}/stream.conf ${NGINX_CONFIG_DIR}/modules-enabled/stream.conf
-        mv -f ${SCRIPT_CONFIG_DIR}/${old_domain}.conf ${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf
-        ln -sf ${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf ${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf
-        # 重启或启动 Nginx
-        handler_nginx_restart
-        exit 1
-    fi
     # 更新脚本配置中的域名
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${CONFIG_DATA["${target_domain}"]}" '.nginx[$key] = $domain')"
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${old_domain}" 'if $key == "domain" then del(.target[$key]) else . end')"
@@ -1989,7 +2527,11 @@ function handler_change_domain() {
         rebuild_stream_config "${SCRIPT_CONFIG}"
     fi
     # 重启或启动 Nginx
-    handler_nginx_restart
+    handler_nginx_restart || return 1
+    if [[ -n "${old_domain}" && "${old_domain,,}" != "${new_domain,,}" && "${stop_cert_service}" == 'y' ]] &&
+        exec_ssl '--status' "--domain=${old_domain}"; then
+        exec_ssl '--stop-renew' "--domain=${old_domain}"
+    fi
 }
 
 # =============================================================================
@@ -2124,8 +2666,8 @@ function handler_web() {
         ;;
     esac
     # 重启或启动 Nginx 与 xray 服务
-    handler_nginx_restart
-    handler_restart
+    handler_nginx_restart || return
+    handler_restart || return
     # 更新脚本配置中的 Web 类型
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg web "${web}" '.nginx.web = $web')"
     # 将更新后的脚本配置写入文件
@@ -2135,8 +2677,8 @@ function handler_web() {
 # =============================================================================
 # 函数名称: handler_quick_install
 # 功能描述: 执行一键快速安装流程。
-#           1. 调用 handler_script_config 配置脚本。
-#           2. 调用 handler_install 安装 Xray。
+#           1. 调用 handler_install 安装 Xray。
+#           2. 调用 handler_script_config 配置脚本。
 #           3. 调用 handler_xray_config 配置 Xray。
 #           4. 添加默认的阻止规则 (BT, CN IP, AD Domain)。
 #           5. 调用 handler_geodata_cron 更新 GeoData 并设置 Cron。
@@ -2147,23 +2689,27 @@ function handler_web() {
 # 返回值: 无 (通过调用一系列处理器函数执行完整安装流程)
 # =============================================================================
 function handler_quick_install() {
+    require_sni_encryption_disabled
     local quick_install_type="${1:-Vision}" # 获取快速安装类型参数，默认为 Vision
-    # 配置脚本 (设置各种参数)
-    handler_script_config "${quick_install_type}"
     # 安装 Xray (使用 release 版本)
-    handler_install 'release'
+    handler_install 'release' 'n' "${quick_install_type,,}" || return
+    # 配置脚本 (设置各种参数)
+    handler_script_config "${quick_install_type}" || return
     # 生成 x25519 配置
-    handler_x25519_config
+    if [[ "${quick_install_type,,}" != 'mkcp' ]]; then
+        handler_x25519_config || return
+    fi
     # 配置 Xray (生成并写入 config.json)
-    handler_xray_config
+    handler_xray_config || return
     # 添加默认的阻止规则
-    add_rule "bt" "protocol" "bittorrent" "block" 1
-    add_rule "cn-ip" "ip" "geoip:cn" "block" "after" "private-ip"
-    add_rule "ad-domain" "domain" "geosite:category-ads-all" "block"
+    add_rule "bt" "protocol" "bittorrent" "block" 1 || return
+    add_rule "cn-ip" "ip" "geoip:cn" "block" "after" "private-ip" || return
+    add_rule "ad-domain" "domain" "geosite:category-ads-all" "block" || return
+    echo "${XRAY_CONFIG}" >"${XRAY_CONFIG_PATH}" || return
     # 更新 GeoData 并设置 Cron 任务 (快速模式)
-    handler_geodata_cron 1
+    handler_geodata_cron 1 || return
     # 重启 Xray 服务
-    handler_restart
+    handler_restart || return
     # 显示分享链接
     handler_share
 }
@@ -2189,26 +2735,44 @@ function main() {
     case "${option}" in
     --quick) handler_quick_install "$1" ;;    # 一键快速安装
     --install) handler_install "$@" ;;        # 安装 Xray
-    --version) handler_xray_version "$1" ;;   # 设置 Xray 版本
     --purge) handler_purge ;;                 # 卸载 Xray
     --nginx-install) handler_nginx_install ;; # 安装 Nginx
     --nginx-update) handler_nginx_update ;;   # 更新 Nginx
     --nginx-purge) handler_nginx_purge ;;     # 卸载 Nginx
+    --migrate-nginx-templates) handler_migrate_nginx_templates ;;
     --script-config)
-        handler_read_xray_config "$1" # 读取 Xray 配置输入
-        handler_script_config         # 更新脚本配置
+        require_sni_encryption_disabled
+        local previous_tag
+        previous_tag="$(jq -r '.xray.tag // "" | ascii_downcase' <<<"${SCRIPT_CONFIG}")" || return
+        handler_read_xray_config "$1" || return
+        handler_script_config || return
+        if [[ "${1,,}" == 'mkcp' ]]; then
+            handler_xray_config "${previous_tag}" # 校验通过后再写入两份配置。
+        else
+            persist_script_config
+        fi
         ;;
     --xray-config)
-        handler_sni_config "$1" # 处理 SNI 配置
-        handler_x25519_config   # 生成 x25519 配置
-        handler_xray_config     # 更新 Xray 配置
+        local tag
+        tag="$(jq -r '.xray.tag // "" | ascii_downcase' <<<"${SCRIPT_CONFIG}")" || return
+        if [[ "${tag}" == 'mkcp' ]]; then
+            handler_xray_config
+            return
+        fi
+        handler_sni_config || return
+        handler_x25519_config || return
+        handler_xray_config || return
+        if [[ "${tag}" == 'sni' ]]; then
+            handler_web "$1" # 先写入 Xray 配置，再启动 Web 和 Xray。
+        fi
         ;;
     --sni-ports) handler_check_sni_ports ;;
+    --sni-encryption) handler_sni_encryption "$1" ;;
     --routing) handler_routing "$@" ;; # 处理路由规则
     --change-domain)
-        handler_change_domain "$1" # 处理域名配置
-        handler_xray_config        # 更新 Xray 配置
-        handler_restart            # 重启 Xray
+        handler_change_domain "$1" || return # 处理域名配置
+        handler_xray_config || return        # 更新 Xray 配置
+        handler_restart || return            # 重启 Xray
         if ! [[ "${CONFIG_DATA['only-change-domain'],,}" == "y" ]]; then
             # 还原 Web 服务
             handler_web "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.web')"
@@ -2226,9 +2790,9 @@ function main() {
     --reset-warp) handler_reset_warp ;;         # 重置 WARP
     --traffic) handler_traffic ;;               # 显示流量统计
     --change-port)
-        handler_change_xray_port  # 处理 Xray 端口配置
-        handler_xray_config       # 更新 Xray 配置
-        handler_restart           # 重启 Xray
+        handler_change_xray_port || return
+        handler_xray_config || return
+        handler_restart || return
         handler_share             # 显示分享链接
         ;;                        # 修改 Xray 端口
     --start) handler_start ;;     # 启动 Xray

@@ -21,6 +21,7 @@ services:
       - backend_data:/cloudreve/data
 
   postgresql:
+    # Keep automatic image updates within the installed PostgreSQL major.
     image: postgres:17
     container_name: postgresql
     environment:
