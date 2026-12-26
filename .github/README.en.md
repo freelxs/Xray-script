@@ -5,7 +5,7 @@
 
 * A pure Shell-based Xray management script
 * Optional configurations:
-  * mKCP (VLESS-mKCP-seed)
+  * mKCP (VLESS Encryption + FinalMask)
   * Vision (VLESS-Vision-REALITY)
   * XHTTP (VLESS-XHTTP-REALITY)
   * Trojan (Trojan-XHTTP-REALITY)
@@ -45,6 +45,12 @@
   * Randomly generated (example: /8ugSUeNJ.9OEnTErb.dVZMUAFu)
   * Custom input (example: /8ugSUeNJ, with or without `/`)
 
+## mKCP compatibility
+
+New mKCP nodes require Xray-core **v26.6.1 or later**. The script generates an ML-KEM-768 VLESS Encryption pair for the node and puts the seed in the `mkcp-legacy` FinalMask. Share links use `encryption` and `fm`; verify that both the client core and its link importer support them. If an imported profile is missing these settings, update the client or configure it manually using the displayed `encryption` and `finalmask` values. Open the node's **UDP** port (random by default) in your firewall.
+
+A script update does not automatically rewrite existing mKCP nodes or their legacy `seed` links, but upgrading the core can still affect legacy connectivity. To migrate, back up both configuration files, reselect mKCP in the configuration menu, and reimport the new link on each client. Old links cannot connect to the new node.
+
 ## FAQ
 
 1. If installation succeeds but the service is unusable, check on the server whether the port is listening and allowed by the firewall (`ss -lnt`, `ufw status`). Do not submit the server IP or port to a third-party probe site.
@@ -52,6 +58,58 @@
 3. Before using SNI configuration, do not enable CDN protection, otherwise SSL issuance may fail.
 4. For upstream/downstream separation details, see [XHTTP: Beyond REALITY][XHTTP] and [xhttp 五合一配置][xhttp 五合一配置].
 5. If you encounter 【Could not get nonce, let's try again】 while issuing certificates with SNI, check the [ZeroSSL status page](https://status.zerossl.com/). Most likely ZeroSSL 【Free ACME Service】 is in 【Service disruption】 or 【Service outage】.
+6. To enable SNI, choose **Manage Configuration → Update Configuration → SNI Split Composite**. For a fresh setup, you can also choose **Full Installation → Custom Configuration**, pick an Xray version, and then select SNI. **SNI Configuration** is only for managing an existing SNI deployment.
+
+### WARP SOCKS outbound compatibility
+
+The script prefers flat SOCKS outbound settings (`settings.address` / `settings.port`) when the installed Xray-core supports them and keeps `settings.servers` for older cores. When you start, restart, or upgrade Xray from the script menu, it validates and converts the standard WARP outbound as needed, preserving the container address, port, and routing rules. There is no need to reset the WARP container. Custom SOCKS settings are not rewritten; migrate them manually if the new core no longer accepts the old format ([Xray-core #7505](https://github.com/XTLS/Xray-core/pull/7505)).
+
+### Optional: Separate SNI VLESS encryption endpoint
+
+On a running SNI deployment, select **Manage Configuration → SNI Configuration → Enable separate SNI encryption endpoint (ML-KEM-768)** (#39). The endpoint is off by default. It uses the existing CDN domain, port 443, and certificate, with a separate UUID, VLESS encryption key pair, and XHTTP path. Existing Vision, Fallback, CDN, and split uplink/downlink nodes are unchanged.
+
+Get the new `SNI-ML-KEM-768-XHTTP` link from the share menu. The client must support XHTTP and VLESS ML-KEM-768 Encryption, and preserve the `encryption` parameter on import. Older clients can continue using the original nodes. The server requires Xray-core v25.9.5 or newer with `xray vlessenc`. If using a CDN, make sure it supports XHTTP traffic on this path and does not cache it.
+
+Enabling or disabling the endpoint validates the configuration, restarts running Xray, and reloads Nginx. Existing Xray connections are briefly interrupted. The script refuses to insert the location if a customized CDN site no longer has the expected start of the `server` block. You can still change the CDN domain from the menu. Disable the endpoint before resetting or switching profiles, uninstalling either service, or downgrading to an unsupported core. Re-enabling generates new credentials and a new link.
+
+#### Manually verifying #39
+
+Use a test VPS with a working SNI deployment. Copy the script version with this feature to the test VPS and run `bash core/main.sh` as root from that checkout so you do not launch an older installed copy. Start with the test CDN hostname set to DNS-only. Confirm the origin presents a trusted TLS certificate and the existing SNI CDN node works.
+
+1. Choose `10` under **Manage Configuration → SNI Configuration** to enable the endpoint. Open `7` (**Share Link & QR Code**) from the main menu and import `SNI-ML-KEM-768-XHTTP`. Check that the client kept the `encryption` value (not `none`) and uses XHTTP, TLS, and the CDN hostname from the link.
+2. Select only the new node. Turn off automatic node switching and direct fallback in the client. If the client exposes a local SOCKS port (`10808` in this example), run this on the client machine:
+
+   ```bash
+   curl --noproxy '' --proxy socks5h://127.0.0.1:10808 --fail --max-time 15 https://example.com/
+   ```
+
+   A page response, not just a latency result, confirms connectivity. Select the original CDN node and make the same request to confirm it still works. For a negative check, duplicate the new node, change only `encryption` to `none`, and reconnect. The request through that copy should fail.
+3. If you use a CDN proxy, turn it on after the direct test passes and repeat the request through the new node. If only the proxied test fails, check XHTTP forwarding, cache rules for the path, and the CDN's TLS settings for the origin.
+4. Choose `11` in the SNI Configuration menu to disable the endpoint. Confirm the link no longer appears in the share menu. With fresh connections, confirm the saved encrypted node no longer works and the original CDN node still does.
+
+Share links contain credentials. Do not post them in public issues or logs.
+
+### Upgrading an older SNI Nginx configuration
+
+After a script update, the installer checks the templates under `/usr/local/nginx/conf/` before opening the menu (#45). It migrates only byte-for-byte matches of the templates shipped with older versions: `conf.d/redirect.conf` and `conf.d/restrict.conf` are checked together to fix HTTP-01 routing, while `web/cloudreve.conf` is migrated independently to fix the upstream Host for HTTP/3 requests.
+
+- Customized files and symlinks are not overwritten. If either HTTP template is customized, missing, or symlinked, both are left in place. If the script reports that it skipped the pair, compare the deployed files with the current templates manually.
+- The installer backs up the templates and runs `nginx -t` before reloading a running Nginx. If validation or reload fails, it rolls back and reports the backup directory if recovery is incomplete. It does not start a stopped Nginx, issue or renew certificates, or migrate the Cloudreve database.
+
+To retry manually, run from the script directory as root:
+
+```bash
+bash core/handler.sh --migrate-nginx-templates
+```
+
+### Troubleshooting SNI certificate renewal
+
+ZeroSSL is the default CA. Its certificates are requested with OCSP Must-Staple, and Nginx enables OCSP stapling. A failed ZeroSSL order does not cause an automatic CA switch. Let's Encrypt no longer provides OCSP responses and is available only by explicit selection. If an older installation already switched to Let's Encrypt, the update leaves that choice intact; select ZeroSSL in SNI Configuration if you need OCSP stapling.
+
+From the script directory on the origin server, run `bash service/ssl.sh --check-http01 --domain=example.com`. It creates a temporary file in the ACME webroot, checks each A/AAAA address for a direct HTTP `200` response on port 80 with the expected body, and removes the file on exit. It does not submit a CA order.
+
+- If the check fails, verify DNS (including AAAA), port 80, and whether Nginx redirects or blocks `/.well-known/acme-challenge/`. Network reachability from the origin may differ from the CA's.
+- A passing check only confirms that the origin can read the file. If acme.sh reports a pending order and an excessive `Retry-After` delay, check the CA's status or wait rather than forcing repeated renewals.
 
 ## Changelog
 
@@ -69,6 +127,16 @@
    5. Editing only the upstream target skips certificate re-issuance; changing the domain issues the new certificate first and then switches over with rollback on failure; deleting a site also removes the site config, symlink, renew record, and certificate directory.
    6. A custom site domain must not duplicate `domain`, `cdn`, or another custom site domain; CA switching and "force renew all certificates" also cover custom site domains.
    7. Custom sites are "pure reverse proxy sites". They do not include Xray `xhttp/grpc` paths and are not managed by the Cloudreve integration; the proxy layer does not inject an extra `Content-Security-Policy`, so CSP should be controlled by the upstream application.
+4. v2026.11.30 fixes `@: unknown option -- -` when installing or updating Xray (#66, #68). Upgrades preserve the existing Xray systemd service configuration, and fresh SNI installations work with the upstream installer's default non-root account.
+   1. If Xray-script is already installed, run it again, accept the script update, and then retry the Xray install or update. You do not need to uninstall your existing setup.
+5. v2026.11.30.1 fixes GeoData updates, WARP image builds on ARM64, and REALITY target port checks. It also improves SNI and Cloudreve v4 configuration management. Run the script again and accept the update; no reinstall is needed.
+   1. GeoData download or validation failures leave existing files untouched. If Xray cannot restart after the files are replaced, the script restores the old files and attempts to recover the service (#55).
+   2. The WARP image now selects packages for the target architecture, fixing ARM64 builds (#42).
+   3. A REALITY target such as `example.com:8443` uses the specified port for TCP and TLS checks. A bare hostname still defaults to `443`; the Xray listen port is configured separately (#61).
+   4. Opening **SNI Configuration** before enabling SNI shows the setup path and returns to the menu without changing configuration (#43). SNI requires different domains for REALITY and CDN (#48).
+   5. Both the standard and Watchtower templates for Cloudreve v4 pin `postgres:17`. If an existing deployment uses `latest`, check the running database's major version and pin the image to match it. Back up and migrate separately before changing major versions (#45).
+6. v2026.12.01 restores Nginx configuration and service state after failed SNI certificate issuance and prevents incorrect domain validation when public IPv6 detection fails (#48). It migrates unmodified legacy Nginx templates to fix HTTP-01 routing and the upstream Host for Cloudreve over HTTP/3, and adds ZeroSSL renewal diagnostics (#45). Run the script again and accept the update; no reinstall is needed.
+7. v2026.12.01.1 fixes mKCP client compatibility with newer Xray cores, adapts WARP SOCKS outbounds to the new format, and adds a separate SNI VLESS encryption endpoint that is off by default (#39). Run the script again and accept the update; no reinstall is needed.
 
 ## Share Links
 
@@ -235,6 +303,8 @@ The downside is long compilation time.
 **Nginx:** `/usr/local/nginx`
 
 **Cloudreve:** `$HOME/.xray-script/docker/cloudreve`
+
+New Cloudreve v4 installations use `postgres:17`, matching the [official Cloudreve Compose file](https://github.com/cloudreve/docker-compose/blob/main/docker-compose.yml). If an existing installation still uses `postgres:latest`, back up the database and pin the deployed Compose file to the PostgreSQL major version that matches your existing data. Use `postgres:17` only if your existing database is on 17. The script does not rewrite deployed Compose files or migrate PostgreSQL data.
 
 **Cloudflare-warp:** `$HOME/.xray-script/docker/warp`
 
